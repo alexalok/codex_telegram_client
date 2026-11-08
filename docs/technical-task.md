@@ -633,8 +633,13 @@ slug is `file_<file_id>`. `report.pdf` → `report_pdf`; same path, new content 
 `report_1_pdf`.
 
 `/get_<slug>` (tapped) or `/get <slug>` (typed) sends the snapshot with `sendDocument`
-as a reply. Bytes other than the snapshot are never sent through an old command;
-a missing snapshot answers "unavailable". The registry is per thread, which is per
+as a reply to the command, with the original basename as the upload file name
+and a caption carrying the full original path as a code span, the snapshot size
+and the time it was captured (for example `/home/u/proj/out/report.pdf` · 1.2 MB ·
+captured 14:02), so the user can see which file and which version arrived even
+though the command itself is a slug. Bytes other than the snapshot are never
+sent through an old command; a missing snapshot answers "unavailable" and still
+names the full path. The registry is per thread, which is per
 topic, which is what "the chat" means in a forum; when a thread gets a new topic
 after an orphaning (§6.3) its registry carries over.
 
@@ -990,7 +995,8 @@ with a budget model calibrated by §15.4; fault injection where stated.
 11. PDF with caption → text ends with the attached-file line and a byte-accurate
     `text_elements` span.
 12. With `allowed_roots = ["/abs/out"]`: `[report.pdf](/abs/out/report.pdf)` →
-    `report.pdf /get_report_pdf`; file rewritten in place with the same size and a
+    `report.pdf /get_report_pdf`; tapping it → document named `report.pdf` with the
+    caption showing `/abs/out/report.pdf`; file rewritten in place with the same size and a
     restored mtime → new message gets `/get_report_1_pdf`, old command → old bytes;
     the same bytes at another path → a separate slug; a file with a 12-character
     extension gets a slug within 32 characters.
