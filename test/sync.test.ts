@@ -96,6 +96,7 @@ test("S4_close_and_reopen_pending_topic_make_no_daemon_calls", async () => {
     const sync = new Sync(h.store, h.client, h.sender, h.config);
     const message = {
       message_id: 1,
+      is_topic_message: true,
       message_thread_id: 44,
       date: 1,
       chat: { id: -100 },

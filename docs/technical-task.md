@@ -245,6 +245,10 @@ the row id so they exist before the thread does.
 
 6.3 Telegram → Codex.
 
+Only `is_topic_message = true` identifies a topic message; otherwise route to
+General even when `message_thread_id` is present (General replies may carry the
+replied-to message ID in that field).
+
 - **Message in General** is the "new chat" input. Step (a) is one transaction:
   insert `topics(create_state=creating_topic, cwd)` where `cwd` is the sender's
   `user_prefs.pending_cwd` (consumed) else `codex.default_cwd`; insert the `inputs` row in

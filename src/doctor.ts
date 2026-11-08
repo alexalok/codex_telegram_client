@@ -11,6 +11,11 @@ export async function doctor(
   if (!codex.connected) await codex.connect();
   messages.push("Codex daemon connected");
   const me = await api.call<{ id: number; username?: string }>("getMe");
+  const webhook = await api.call<{ url: string }>("getWebhookInfo");
+  if (webhook.url)
+    throw Error(
+      "A Telegram webhook is configured; polling cannot start. Remove it manually with the Bot API deleteWebhook method (drop_pending_updates=false), then rerun ctc doctor. No webhook was changed.",
+    );
   const chat = await api.call<{ is_forum?: boolean; type: string }>("getChat");
   if (chat.type !== "supergroup" || !chat.is_forum)
     throw Error("telegram.chat_id must be a supergroup with Topics enabled");
@@ -31,9 +36,22 @@ export async function doctor(
     `Telegram bot @${me.username ?? me.id} has required topic permissions`,
   );
   for (const userId of config.telegram.allowed_user_ids) {
-    const user = await api.call<{ is_anonymous?: boolean }>("getChatMember", {
-      user_id: userId,
-    });
+    let user: { status: string; is_anonymous?: boolean; is_member?: boolean };
+    try {
+      user = await api.call("getChatMember", { user_id: userId });
+    } catch {
+      throw Error(
+        `Cannot verify allowed user ${userId} in the configured group; check the numeric user ID, group membership, and bot access`,
+      );
+    }
+    if (
+      user.status === "left" ||
+      user.status === "kicked" ||
+      (user.status === "restricted" && user.is_member === false)
+    )
+      throw Error(
+        `Allowed user ${userId} is not a member of the configured group (status: ${user.status}); add the user or correct telegram.allowed_user_ids`,
+      );
     if (user.is_anonymous)
       messages.push(
         `Warning: allowed user ${userId} posts anonymously; those messages are ignored`,

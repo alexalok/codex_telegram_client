@@ -18,6 +18,7 @@ import type { Store } from "../store/index.js";
 import type { Sync, Topic } from "../sync/index.js";
 import type { Sender } from "../telegram/sender.js";
 import type { Entity, Media, Message, Update } from "../telegram/types.js";
+import { topicThreadId } from "../telegram/types.js";
 export interface InputRow {
   id: number;
   topic_id: number;
@@ -121,7 +122,7 @@ export class Inputs {
         {
           method: "sendMessage",
           params: {
-            message_thread_id: message.message_thread_id,
+            message_thread_id: topicThreadId(message) || undefined,
             text: command.startsWith("get")
               ? "not found"
               : "Client command is unavailable in this input-only context",
@@ -149,13 +150,13 @@ export class Inputs {
           .filter(
             (u) =>
               u.message?.media_group_id === message.media_group_id &&
-              u.message?.message_thread_id === message.message_thread_id &&
+              topicThreadId(u.message) === topicThreadId(message) &&
               u.message?.from?.id === message.from?.id,
           )
       : [update];
     const id = this.store.transaction(() => {
       let topic: Topic;
-      if (!message.message_thread_id || message.message_thread_id === 1) {
+      if (!topicThreadId(message)) {
         const cwd =
           this.store.get<{ pending_cwd: string | null }>(
             "SELECT pending_cwd FROM user_prefs WHERE user_id=?",
@@ -180,9 +181,9 @@ export class Inputs {
         );
       } else
         topic =
-          this.sync.byTelegram(message.message_thread_id) ??
+          this.sync.byTelegram(topicThreadId(message)) ??
           this.sync.insertTelegram(
-            message.message_thread_id,
+            topicThreadId(message),
             message.reply_to_message?.forum_topic_created?.name ?? "New chat",
             message.reply_to_message?.forum_topic_created
               ? "user"
@@ -203,7 +204,7 @@ export class Inputs {
           id,
           update.message?.message_id ?? 0,
         );
-      if (!message.message_thread_id || message.message_thread_id === 1)
+      if (!topicThreadId(message))
         this.store.run(
           "UPDATE topics SET opener_input_id=? WHERE id=?",
           id,

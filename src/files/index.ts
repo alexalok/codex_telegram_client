@@ -89,13 +89,17 @@ function references(text: string): Reference[] {
     /(?:\/(?!\/)|~\/|\$HOME\/)[^\s`<>"'\[\]{}]+/g,
   )) {
     const start = match.index;
-    if (start > 0 && !/[\s([{"']/.test(text[start - 1] ?? "")) continue;
+    if (start > 0 && !/[\s([{"'*_]/.test(text[start - 1] ?? "")) continue;
     let path = match[0].replace(/[.,;:!?]+$/, "");
     while (
       path.endsWith(")") &&
       (path.match(/\)/g)?.length ?? 0) > (path.match(/\(/g)?.length ?? 0)
     )
       path = path.slice(0, -1).replace(/[.,;:!?]+$/, "");
+    const opening = text.slice(0, start).match(/[*_]+$/)?.[0];
+    const closing = opening ? [...opening].reverse().join("") : "";
+    if (closing && path.endsWith(closing))
+      path = path.slice(0, -closing.length);
     const end = start + path.length;
     if (path.length > 1 && !overlaps(start, end))
       found.push({ start, end, path, label: "" });

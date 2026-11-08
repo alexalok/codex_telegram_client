@@ -153,6 +153,18 @@ test("S12_prose_scanner_preserves_urls_code_and_relative_paths", async () => {
       ),
       `\`\`\`sh\ncat ${path}\n\`\`\`\nSee \`report.pdf\` /get_report_pdf!`,
     );
+    for (const marker of ["*", "**", "_", "__", "***"]) {
+      assert.equal(
+        await files.transform(topic, "scan", `See ${marker}${path}${marker}.`),
+        `See ${marker}\`report.pdf\` /get_report_pdf${marker}.`,
+      );
+    }
+    const underscored = join(h.dir, "my_report_.pdf");
+    await writeFile(underscored, "underscore filename");
+    assert.equal(
+      await files.transform(topic, "scan", `**${underscored}**`),
+      "**`my_report_.pdf` /get_my_report_pdf**",
+    );
     const register = files.register.bind(files);
     files.register = async () => {
       throw Error("injected copy failure");
@@ -194,6 +206,8 @@ test("S12_slug_truncation_trims_underscores_and_get_uses_old_bytes_and_html_capt
     await runtime.command(
       {
         message_id: 333,
+        is_topic_message: true,
+        is_topic_message: true,
         message_thread_id: topic.message_thread_id,
         date: 1,
         chat: { id: -100 },

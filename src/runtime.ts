@@ -4,6 +4,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { CodexClient } from "./codex/client.js";
 import type { ServerNotification } from "./codex/generated/ServerNotification.js";
 import type { ServerRequest } from "./codex/generated/ServerRequest.js";
+import type { Model } from "./codex/generated/v2/Model.js";
+import type { ModelListResponse } from "./codex/generated/v2/ModelListResponse.js";
 import type { Config } from "./config/index.js";
 import { Files } from "./files/index.js";
 import { Requests } from "./requests/index.js";
@@ -15,6 +17,7 @@ import {
   type Callback,
   type Message,
   service,
+  topicThreadId,
   type Update,
 } from "./telegram/types.js";
 import { type InputRow, Inputs } from "./turns/input.js";
@@ -33,6 +36,9 @@ export class ClientRuntime {
   private controller = new AbortController();
   private reconnecting: Promise<void> | undefined;
   private recovery = false;
+  private starting = false;
+  private disconnectedDuringReconnect = false;
+  private writingReceipts = new Set<number>();
   private buffered: ServerNotification[] = [];
   private bufferedRequests: ServerRequest[] = [];
   private loops: Promise<void>[] = [];
@@ -114,11 +120,10 @@ export class ClientRuntime {
     if (!match) return false;
     const command = match[1] ?? "";
     const argument = match[2]?.trim() ?? "";
-    const general =
-      !message.message_thread_id || message.message_thread_id === 1;
+    const general = !topicThreadId(message);
     const topic = general
       ? undefined
-      : this.sync.byTelegram(message.message_thread_id ?? 0);
+      : this.sync.byTelegram(topicThreadId(message));
     if (
       ![
         "new",
@@ -178,8 +183,12 @@ export class ClientRuntime {
           });
           const t = result.thread;
           text = `${topic.thread_id}\nmodel: ${t.model ?? "default"}\neffort: ${t.reasoningEffort ?? "default"}\ncwd: ${t.cwd}\nstate: ${t.status.type}\n${text}`;
-          const limits = await this.codex.call("account/rateLimits/read", {});
-          text += `\nRate limits: ${JSON.stringify(limits)}`;
+          try {
+            const limits = await this.codex.call("account/rateLimits/read", {});
+            text += `\nRate limits: ${JSON.stringify(limits)}`;
+          } catch {
+            text += "\nRate limits unavailable";
+          }
         }
         await this.notice(message, owner, text);
         return true;
@@ -194,14 +203,22 @@ export class ClientRuntime {
         return true;
       }
       if (command === "stop") {
-        const turn = this.store.get<{ turn_id: string }>(
-          "SELECT turn_id FROM turns WHERE thread_id=? AND completed_at IS NULL ORDER BY started_at DESC LIMIT 1",
-          topic.thread_id,
-        );
-        if (turn)
+        let turnId = this.sync.activeTurns.get(topic.thread_id);
+        if (!turnId) {
+          const history = await this.codex.call("thread/turns/list", {
+            threadId: topic.thread_id,
+            limit: 100,
+            itemsView: "summary",
+            sortDirection: "desc",
+          });
+          turnId = history.data.find(
+            (turn) => turn.status === "inProgress",
+          )?.id;
+        }
+        if (turnId)
           await this.codex.call("turn/interrupt", {
             threadId: topic.thread_id,
-            turnId: turn.turn_id,
+            turnId,
           });
         else await this.notice(message, owner, "No running turn");
         return true;
@@ -226,14 +243,43 @@ export class ClientRuntime {
           });
           await this.notice(message, owner, `${command}: ${argument}`);
         } else {
-          const models = await this.codex.call("model/list", {});
-          const choices =
-            command === "model"
-              ? models.data.map((model) => model.model)
+          const models: Model[] = [];
+          let cursor: string | null = null;
+          do {
+            const page: ModelListResponse = await this.codex.call(
+              "model/list",
+              {
+                cursor,
+                limit: 100,
+              },
+            );
+            models.push(...page.data);
+            cursor = page.nextCursor;
+          } while (cursor);
+          let choices = models.map((model) => model.model);
+          if (command === "effort") {
+            const { thread } = await this.codex.call("thread/read", {
+              threadId: topic.thread_id,
+              includeTurns: false,
+            });
+            const selected =
+              models.find((model) => model.model === thread.model) ??
+              models.find((model) => model.isDefault);
+            // Older catalogs may omit efforts; retain the protocol enum as a fallback.
+            choices = selected?.supportedReasoningEfforts?.length
+              ? selected.supportedReasoningEfforts.map(
+                  (option) => option.reasoningEffort,
+                )
               : ["none", "minimal", "low", "medium", "high", "xhigh"];
+          }
           this.store.setState(
             `settings:${updateId}`,
-            JSON.stringify({ topicId: topic.id, kind: command, choices }),
+            JSON.stringify({
+              topicId: topic.id,
+              kind: command,
+              choices,
+              createdAt: Date.now(),
+            }),
           );
           await this.sender.send("notice", owner, 0, topic.id, {
             method: "sendMessage",
@@ -273,14 +319,23 @@ export class ClientRuntime {
       kind: "model" | "effort";
       choices: string[];
     };
-    const topic = this.sync.topic(topicId);
+    const topic = this.store.get<Topic>(
+      "SELECT * FROM topics WHERE id=?",
+      topicId,
+    );
     const value = choices[Number(match[2])];
     if (
       !value ||
-      !topic.thread_id ||
-      callback.message?.message_thread_id !== topic.message_thread_id
-    )
+      !topic?.thread_id ||
+      topicThreadId(callback.message) !== topic.message_thread_id
+    ) {
+      await this.sender.action(
+        "answerCallbackQuery",
+        { callback_query_id: callback.id, text: "expired" },
+        1,
+      );
       return;
+    }
     await this.codex.request("thread/settings/update", {
       threadId: topic.thread_id,
       [kind]: value,
@@ -314,7 +369,35 @@ export class ClientRuntime {
       : this.store.all(
           "SELECT local_id,method FROM server_requests WHERE state='open'",
         );
-    return `Failed sends: ${JSON.stringify(failed)}\nOpen requests: ${JSON.stringify(requests)}${topic ? "" : `\nOrphaned topics: ${JSON.stringify(orphaned)}\nCreating topics: ${JSON.stringify(creating)}`}`;
+    const lines = (
+      label: string,
+      rows: Record<string, unknown>[],
+      format: (row: Record<string, unknown>) => string,
+    ) =>
+      `${label}: ${rows.length ? `\n${rows.map(format).join("\n")}` : "none"}`;
+    return [
+      lines(
+        "Failed sends",
+        failed,
+        (r) =>
+          `#${r.id}: ${r.owner_kind}${r.topic_id ? ` (topic ${r.topic_id})` : ""}`,
+      ),
+      lines("Open requests", requests, (r) => `#${r.local_id}: ${r.method}`),
+      ...(topic
+        ? []
+        : [
+            lines(
+              "Orphaned topics",
+              orphaned,
+              (r) => `#${r.id}: ${r.orphan_cause} (${r.former_thread_id})`,
+            ),
+            lines(
+              "Creating topics",
+              creating,
+              (r) => `#${r.id}: ${r.create_state}`,
+            ),
+          ]),
+    ].join("\n");
   }
   private async notice(
     message: Message,
@@ -326,11 +409,11 @@ export class ClientRuntime {
       "notice",
       owner,
       0,
-      this.sync.byTelegram(message.message_thread_id ?? 0)?.id ?? null,
+      this.sync.byTelegram(topicThreadId(message))?.id ?? null,
       {
         method: "sendMessage",
         params: {
-          message_thread_id: message.message_thread_id,
+          message_thread_id: topicThreadId(message) || undefined,
           text: safe.slice(0, 4096),
         },
         lane: 2,
@@ -377,8 +460,21 @@ export class ClientRuntime {
     );
     await this.notifications.run(threadId, async () => {
       await this.sync.daemon(notification);
-      if (notification.method === "serverRequest/resolved")
+      if (notification.method === "serverRequest/resolved") {
         this.requests.resolved(notification.params.requestId);
+        const waiting = this.sync.byThread(threadId);
+        if (
+          waiting &&
+          !this.store.get(
+            "SELECT 1 FROM server_requests WHERE thread_id=? AND state='open'",
+            threadId,
+          )
+        )
+          await this.sync.icon(
+            waiting.id,
+            this.sync.activeTurns.has(threadId) ? "running" : "idle",
+          );
+      }
       await this.outputs.daemon(notification);
       const topic = this.sync.byThread(threadId);
       if (!topic || topic.orphaned) return;
@@ -389,11 +485,18 @@ export class ClientRuntime {
         "SELECT * FROM inputs WHERE turn_id=? ORDER BY id LIMIT 1",
         turnId,
       );
-      if (notification.method === "item/started" && input)
+      if (
+        notification.method === "item/started" &&
+        input &&
+        !this.writingReceipts.has(input.id)
+      ) {
+        this.writingReceipts.add(input.id);
         await this.receipt(topic, input, "✍");
+      }
       if (notification.method === "turn/started")
         await this.sync.icon(topic.id, "running");
       if (notification.method === "turn/completed") {
+        if (input) this.writingReceipts.delete(input.id);
         if (input)
           await this.receipt(
             topic,
@@ -418,37 +521,76 @@ export class ClientRuntime {
       this.bufferedRequests.push(request);
       return;
     }
-    void this.requests.handle(request).catch((error) => this.log(error));
+    void this.request(request).catch((error) => this.log(error));
   };
+  private request(request: ServerRequest): Promise<void> {
+    const p = request.params;
+    const threadId =
+      "threadId" in p
+        ? String(p.threadId)
+        : "conversationId" in p
+          ? String(p.conversationId)
+          : "global";
+    return this.notifications.run(threadId, () =>
+      this.requests.handle(request),
+    );
+  }
   private handleDisconnect = (): void => {
-    if (this.stopping || this.reconnecting) return;
+    if (this.stopping) return;
+    if (!this.store.getState("outage_started_at"))
+      this.store.setState("outage_started_at", Date.now());
+    if (this.reconnecting || this.starting) {
+      this.disconnectedDuringReconnect = true;
+      return;
+    }
+    this.disconnectedDuringReconnect = false;
     void this.requests.stale().catch((error) => this.log(error));
     this.reconnecting = this.reconnect()
       .catch((error) => this.log(error))
       .finally(() => {
         this.reconnecting = undefined;
+        if (
+          !this.stopping &&
+          (this.disconnectedDuringReconnect || !this.codex.connected)
+        ) {
+          this.disconnectedDuringReconnect = false;
+          if (!this.codex.connected) this.handleDisconnect();
+        }
       });
   };
-  private async reconnect(): Promise<void> {
-    await this.codex.reconnect(this.controller.signal, async (down) => {
-      await this.sender.send(
-        "notice",
-        `connection:${down}:${Date.now()}`,
-        0,
-        null,
-        {
-          method: "sendMessage",
-          params: {
-            text: down
-              ? "Codex has been unavailable for five minutes"
-              : "Codex connection restored",
-          },
-          lane: 2,
-        },
-      );
+  private async connectionNotice(down: boolean): Promise<void> {
+    const outage = this.store.getState("outage_started_at");
+    if (!outage) return;
+    await this.sender.send("notice", `connection:${down}:${outage}`, 0, null, {
+      method: "sendMessage",
+      params: {
+        text: down
+          ? "Codex has been unavailable for five minutes"
+          : "Codex connection restored",
+      },
+      lane: 2,
     });
+  }
+  private async finishOutage(): Promise<void> {
+    const outage = this.store.getState("outage_started_at");
+    if (!outage || !this.codex.connected) return;
+    if (
+      this.store.get(
+        "SELECT 1 FROM sends WHERE owner_kind='notice' AND owner_id=? AND state='done'",
+        `connection:true:${outage}`,
+      )
+    )
+      await this.connectionNotice(false);
+    if (this.codex.connected)
+      this.store.run("DELETE FROM sync_state WHERE key='outage_started_at'");
+  }
+  private async reconnect(): Promise<void> {
+    await this.codex.reconnect(this.controller.signal, (down) =>
+      this.connectionNotice(down),
+    );
     if (this.stopping) return;
     await this.recover();
+    await this.finishOutage();
   }
   private async recover(): Promise<void> {
     this.recovery = true;
@@ -459,68 +601,92 @@ export class ClientRuntime {
       await this.outputs.recover();
     } finally {
       this.recovery = false;
-      const notifications = this.buffered.splice(0);
-      for (const notification of notifications)
-        await this.notification(notification);
-      for (const request of this.bufferedRequests.splice(0))
-        await this.requests.handle(request);
+      // Enqueue the entire snapshot synchronously; live events cannot overtake it.
+      const replay = this.buffered
+        .splice(0)
+        .map((notification) => this.notification(notification));
+      const requests = this.bufferedRequests
+        .splice(0)
+        .map((request) => this.request(request));
+      await Promise.all([...replay, ...requests]);
     }
     await this.sync.reconcile(true);
   }
   async start(): Promise<void> {
-    this.recovery = true;
-    this.codex.on("notification", this.handleNotification);
-    this.codex.on("request", this.handleRequest);
-    this.codex.on("disconnected", this.handleDisconnect);
-    await this.requests.stale(false);
-    // A failed first connection does not block Telegram drain and persisted topic intents.
-    if (!this.codex.connected)
+    this.starting = true;
+    try {
+      this.recovery = true;
+      this.codex.on("notification", this.handleNotification);
+      this.codex.on("request", this.handleRequest);
+      this.codex.on("disconnected", this.handleDisconnect);
+      await this.requests.stale(false);
+      // A failed first connection does not block Telegram drain and persisted topic intents.
+      if (!this.codex.connected)
+        try {
+          await this.codex.connect();
+        } catch (error) {
+          this.log(error);
+        }
+      const lastPoll = this.poller.previousPollAt;
+      await this.poller.drainStartup(this.controller.signal);
+      await this.requests.stale();
+      for (const row of this.store.all<{ json: string }>(
+        "SELECT json FROM updates WHERE state='new' ORDER BY update_id",
+      )) {
+        const update = JSON.parse(row.json) as Update;
+        if (update.message && service(update.message)) {
+          await this.sync.telegramService(update.message);
+          this.store.run(
+            "UPDATE updates SET state='processed' WHERE update_id=?",
+            update.update_id,
+          );
+        }
+      }
+      if (this.codex.connected) {
+        try {
+          await this.recover();
+          await this.finishOutage();
+        } catch (error) {
+          if (this.codex.connected) throw error;
+          this.log(error);
+        }
+      } else {
+        await this.inputs.recoverCreations();
+        this.handleDisconnect();
+      }
+      for (const [topic, count] of this.poller.skipped) {
+        await this.sender.send(
+          "notice",
+          `downtime:${this.store.getState("downtime_batch")}:${topic}`,
+          0,
+          this.sync.byTelegram(topic)?.id ?? null,
+          {
+            method: "sendMessage",
+            params: {
+              message_thread_id: topic || undefined,
+              text: `${lastPoll < Date.now() - 86400000 ? "At least " : ""}${count.count} messages between ${new Date(count.from * 1000).toTimeString().slice(0, 5)} and ${new Date(count.to * 1000).toTimeString().slice(0, 5)} were not processed; resend what is still relevant`,
+            },
+            lane: 2,
+          },
+        );
+      }
+      this.poller.skipped.clear();
+      this.store.setState("downtime_counts", "[]");
       try {
-        await this.codex.connect();
+        await this.registerCommands();
       } catch (error) {
         this.log(error);
       }
-    const lastPoll = this.poller.previousPollAt;
-    await this.poller.drainStartup(this.controller.signal);
-    await this.requests.stale();
-    for (const row of this.store.all<{ json: string }>(
-      "SELECT json FROM updates WHERE state='new' ORDER BY update_id",
-    )) {
-      const update = JSON.parse(row.json) as Update;
-      if (update.message && service(update.message)) {
-        await this.sync.telegramService(update.message);
-        this.store.run(
-          "UPDATE updates SET state='processed' WHERE update_id=?",
-          update.update_id,
-        );
-      }
-    }
-    if (this.codex.connected) await this.recover();
-    else {
-      await this.inputs.recoverCreations();
-      this.handleDisconnect();
-    }
-    for (const [topic, count] of this.poller.skipped) {
-      await this.sender.send(
-        "notice",
-        `downtime:${this.store.getState("downtime_batch")}:${topic}`,
-        0,
-        this.sync.byTelegram(topic)?.id ?? null,
-        {
-          method: "sendMessage",
-          params: {
-            message_thread_id: topic || undefined,
-            text: `${lastPoll < Date.now() - 86400000 ? "At least " : ""}${count.count} messages between ${new Date(count.from * 1000).toISOString()} and ${new Date(count.to * 1000).toISOString()} were not processed; resend what is still relevant`,
-          },
-          lane: 2,
-        },
+      void this.poller.process().catch((error) => this.log(error));
+      this.loops.push(
+        this.pollLoop(),
+        this.reconcileLoop(),
+        this.presenceLoop(),
       );
+    } finally {
+      this.starting = false;
+      if (!this.stopping && !this.codex.connected) this.handleDisconnect();
     }
-    this.poller.skipped.clear();
-    this.store.setState("downtime_counts", "[]");
-    await this.registerCommands();
-    void this.poller.process().catch((error) => this.log(error));
-    this.loops.push(this.pollLoop(), this.reconcileLoop(), this.presenceLoop());
   }
   private async registerCommands(): Promise<void> {
     const commands = [
@@ -609,41 +775,50 @@ export class ClientRuntime {
         () => {},
       );
       if (this.stopping) return;
-      for (const topic of this.store.all<Topic>(
-        "SELECT DISTINCT topics.* FROM topics JOIN turns ON turns.thread_id=topics.thread_id WHERE turns.completed_at IS NULL AND topics.orphaned=0",
-      )) {
-        if (this.config.telegram.typing)
-          void this.sender
-            .action(
-              "sendChatAction",
-              { message_thread_id: topic.message_thread_id, action: "typing" },
-              4,
-              `typing:${topic.id}`,
-            )
-            .catch((error) => this.log(error));
+      try {
+        await this.presence();
+      } catch (error) {
+        this.log(error);
       }
-      if (this.config.codex.unsubscribe_idle_hours > 0 && this.codex.connected)
-        for (const topic of this.store.all<Topic>(
-          "SELECT * FROM topics WHERE orphaned=0 AND codex_archived=0 AND last_activity_at<?",
-          Date.now() - this.config.codex.unsubscribe_idle_hours * 3600000,
-        )) {
-          if (
-            topic.thread_id &&
-            this.codex.subscribed.has(topic.thread_id) &&
-            !this.store.get(
-              "SELECT 1 FROM turns WHERE thread_id=? AND completed_at IS NULL",
-              topic.thread_id,
-            )
-          ) {
-            await this.codex.call("thread/unsubscribe", {
-              threadId: topic.thread_id,
-            });
-            this.codex.subscribed.delete(topic.thread_id);
-            this.codex.unsubscribedIdleAt.set(topic.thread_id, Date.now());
-          }
-        }
     }
   }
+  async presence(): Promise<void> {
+    for (const topic of this.store.all<Topic>(
+      "SELECT DISTINCT topics.* FROM topics JOIN turns ON turns.thread_id=topics.thread_id WHERE turns.completed_at IS NULL AND topics.orphaned=0 AND topics.codex_archived=0 AND turns.started_at>?",
+      Date.now() - 3600000,
+    )) {
+      if (this.config.telegram.typing)
+        void this.sender
+          .action(
+            "sendChatAction",
+            { message_thread_id: topic.message_thread_id, action: "typing" },
+            4,
+            `typing:${topic.id}`,
+          )
+          .catch((error) => this.log(error));
+    }
+    if (this.config.codex.unsubscribe_idle_hours > 0 && this.codex.connected)
+      for (const topic of this.store.all<Topic>(
+        "SELECT * FROM topics WHERE orphaned=0 AND codex_archived=0 AND last_activity_at<?",
+        Date.now() - this.config.codex.unsubscribe_idle_hours * 3600000,
+      )) {
+        if (
+          topic.thread_id &&
+          this.codex.subscribed.has(topic.thread_id) &&
+          !this.store.get(
+            "SELECT 1 FROM turns WHERE thread_id=? AND completed_at IS NULL",
+            topic.thread_id,
+          )
+        ) {
+          await this.codex.call("thread/unsubscribe", {
+            threadId: topic.thread_id,
+          });
+          this.codex.subscribed.delete(topic.thread_id);
+          this.codex.unsubscribedIdleAt.set(topic.thread_id, Date.now());
+        }
+      }
+  }
+
   async stop(): Promise<void> {
     this.stopping = true;
     this.outputs.close();

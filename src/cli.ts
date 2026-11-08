@@ -84,9 +84,18 @@ async function main(): Promise<void> {
   };
   process.once("SIGINT", () => void stop());
   process.once("SIGTERM", () => void stop());
-  await runtime.start();
+  try {
+    await runtime.start();
+  } catch (error) {
+    console.error(
+      error instanceof Error ? error.message : "ctc startup failed",
+    );
+    await runtime.stop();
+    store.close();
+    process.exit(1);
+  }
 }
 main().catch((error) => {
   console.error(error instanceof Error ? error.message : "ctc failed");
-  process.exitCode = 1;
+  process.exit(1);
 });

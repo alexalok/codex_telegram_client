@@ -116,6 +116,7 @@ test("review2_skill_file_spans_exact_names_reserved_commands_and_safe_inbox_name
     );
     const message = {
       message_id: 1,
+      is_topic_message: true,
       message_thread_id: 40,
       date: 1,
       chat: { id: -100 },
@@ -180,6 +181,7 @@ test("review2_queue_correlation_and_mismatched_turn_steer_use_verified_shapes", 
     const input = new Inputs(h.store, h.client, h.sender, sync, h.config);
     const message = {
       message_id: 1,
+      is_topic_message: true,
       message_thread_id: 40,
       date: 1,
       chat: { id: -100 },

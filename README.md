@@ -101,8 +101,11 @@ ctc link
 ctc
 ```
 
-`doctor` checks the daemon, group type, bot permissions, allowed users, configured
-icons, and voice endpoint when enabled. `link` runs the same checks and records
+`doctor` checks the daemon, webhook state, group type, bot permissions, allowed
+users' group membership, configured icons, and voice endpoint when enabled. A
+configured webhook blocks polling: remove it manually using Telegram's
+`deleteWebhook` method with `drop_pending_updates=false`, then rerun doctor.
+Doctor never changes the webhook. `link` runs the same checks and records
 the group in the local database; it sends no chat message. `ctc` (or `ctc run`)
 starts polling. All three accept `--config /absolute/path/config.toml`; the
 default is `~/.config/codex_telegram_client/config.toml`. Relative config paths
@@ -178,7 +181,8 @@ count of skipped turns. Mapped idle threads stay subscribed by default
 (`unsubscribe_idle_hours = 0`); long-term daemon pinning behavior is unverified.
 
 Inbound files are limited to 20 MB by the Bot API download path; outbound uploads
-to 50 MB. Voice also has a 20,000,000-byte cap. The default snapshot cap is
+to 50 MB. The transcription endpoint path has a 25,000,000-byte audio cap;
+Telegram's 20 MB download limit still applies before transcription. The default snapshot cap is
 52,428,800 bytes. Images use photos when possible and otherwise documents.
 Allowed file roots are the thread working directory, `/tmp`, and configured
 `files.allowed_roots`; credential/configuration deny rules take precedence.

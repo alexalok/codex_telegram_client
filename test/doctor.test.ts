@@ -9,11 +9,21 @@ type Options = {
   member?: object;
   anonymous?: boolean;
   icons?: string[];
+  webhook?: string;
+  userStatus?: string;
+  missingUser?: boolean;
 };
 async function setup(options: Options = {}) {
   const h = await harness();
   h.config.voice.enabled = false;
   h.setBotHandler((method, params) => {
+    if (method === "getWebhookInfo") return { url: options.webhook ?? "" };
+    if (
+      method === "getChatMember" &&
+      params.user_id !== 90 &&
+      options.missingUser
+    )
+      throw Error("Bad Request: user not found");
     if (method === "getMe") return { id: 90, username: "test_bot" };
     if (method === "getChat")
       return options.chat ?? { type: "supergroup", is_forum: true };
@@ -24,7 +34,10 @@ async function setup(options: Options = {}) {
             can_manage_topics: true,
             can_delete_messages: true,
           })
-        : { status: "member", is_anonymous: options.anonymous ?? false };
+        : {
+            status: options.userStatus ?? "member",
+            is_anonymous: options.anonymous ?? false,
+          };
     if (method === "getForumTopicIconStickers")
       return (options.icons ?? []).map((custom_emoji_id) => ({
         custom_emoji_id,
@@ -45,7 +58,14 @@ test("doctor connects fake daemon and checks forum permissions without posting",
     ]);
     assert.deepEqual(
       h.botCalls.map((c) => c.method),
-      ["getMe", "getChat", "getChatMember", "getChatMember", "getChatMember"],
+      [
+        "getMe",
+        "getWebhookInfo",
+        "getChat",
+        "getChatMember",
+        "getChatMember",
+        "getChatMember",
+      ],
     );
     assert.deepEqual(
       h.botCalls
@@ -164,5 +184,45 @@ test("doctor probes voice with real multipart silent WAV and propagates endpoint
   } finally {
     await h.close();
     await new Promise<void>((r) => endpoint.close(() => r()));
+  }
+});
+
+test("doctor reports a configured webhook with manual deletion instructions only", async () => {
+  const h = await setup({
+    webhook: "https://example.test/private-webhook-secret",
+  });
+  try {
+    await assert.rejects(doctor(h.config, h.client, h.api), (error) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /webhook.*deleteWebhook/i);
+      assert.match(error.message, /drop_pending_updates=false/);
+      assert.doesNotMatch(error.message, /private-webhook-secret/);
+      return true;
+    });
+    assert.ok(h.botCalls.some((call) => call.method === "getWebhookInfo"));
+    assert.ok(h.botCalls.every((call) => call.method !== "deleteWebhook"));
+  } finally {
+    await h.close();
+  }
+});
+test("doctor identifies missing and departed allowed users", async () => {
+  for (const options of [
+    { missingUser: true },
+    { userStatus: "left" },
+    { userStatus: "kicked" },
+  ]) {
+    const h = await setup(options);
+    try {
+      await assert.rejects(doctor(h.config, h.client, h.api), (error) => {
+        assert.ok(error instanceof Error);
+        assert.match(error.message, /allowed user 7/i);
+        assert.match(error.message, /group/);
+        if (options.userStatus)
+          assert.ok(error.message.includes(options.userStatus));
+        return true;
+      });
+    } finally {
+      await h.close();
+    }
   }
 });

@@ -257,6 +257,9 @@ export async function harness() {
     failPage: (v: boolean) => {
       failPage = v;
     },
+    disconnect: () => {
+      for (const peer of ws.clients) peer.terminate();
+    },
     close: async () => {
       client.close();
       for (const p of ws.clients) p.terminate();

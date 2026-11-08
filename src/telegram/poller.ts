@@ -2,12 +2,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { SECRET_MARKER } from "../requests/index.js";
 import { KeyedWorkers, type Store } from "../store/index.js";
 import { type BotApi, BotError } from "./api.js";
-import { type Message, service, type Update } from "./types.js";
-export function topicKey(message?: Partial<Message>): number {
-  return !message?.message_thread_id || message.message_thread_id === 1
-    ? 0
-    : message.message_thread_id;
-}
+import { service, topicThreadId, type Update } from "./types.js";
+export const topicKey = topicThreadId;
 export class Poller {
   readonly workers = new KeyedWorkers();
   private polling = false;

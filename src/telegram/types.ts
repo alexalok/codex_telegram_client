@@ -19,6 +19,7 @@ export interface Media {
 export interface Message {
   message_id: number;
   message_thread_id?: number;
+  is_topic_message?: boolean;
   date: number;
   chat: { id: number };
   from?: User;
@@ -56,4 +57,10 @@ export function service(message: Message): boolean {
     message.forum_topic_closed ||
     message.forum_topic_reopened
   );
+}
+
+export function topicThreadId(message?: Partial<Message>): number {
+  return message?.is_topic_message === true
+    ? (message.message_thread_id ?? 0)
+    : 0;
 }

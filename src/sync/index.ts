@@ -5,6 +5,7 @@ import type { ServerNotification } from "../codex/generated/ServerNotification.j
 import type { Thread } from "../codex/generated/v2/Thread.js";
 import type { ThreadListResponse } from "../codex/generated/v2/ThreadListResponse.js";
 import { absent, sourceKinds } from "../codex/protocol.js";
+import { topicThreadId } from "../telegram/types.js";
 
 export { sourceKinds } from "../codex/protocol.js";
 
@@ -353,11 +354,11 @@ export class Sync {
     }
   }
   async telegramService(message: Message): Promise<void> {
-    if (!message.message_thread_id) return;
+    if (!topicThreadId(message)) return;
     const row =
-      this.byTelegram(message.message_thread_id) ??
+      this.byTelegram(topicThreadId(message)) ??
       this.insertTelegram(
-        message.message_thread_id,
+        topicThreadId(message),
         message.forum_topic_created?.name ??
           message.reply_to_message?.forum_topic_created?.name ??
           "New chat",

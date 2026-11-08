@@ -8,7 +8,12 @@ import { truncateText } from "../render/index.js";
 import { KeyedWorkers, type Store } from "../store/index.js";
 import type { Sync } from "../sync/index.js";
 import type { Sender } from "../telegram/sender.js";
-import type { Callback, Message, Update } from "../telegram/types.js";
+import {
+  type Callback,
+  type Message,
+  topicThreadId,
+  type Update,
+} from "../telegram/types.js";
 export const SECRET_MARKER =
   "🔒 Secret question — reply to this message to answer";
 interface RequestRow {
@@ -381,7 +386,7 @@ export class Requests {
     await this.sender.send("notice", `expired:${message.message_id}`, 0, null, {
       method: "sendMessage",
       params: {
-        message_thread_id: message.message_thread_id,
+        message_thread_id: topicThreadId(message) || undefined,
         text: "this question has expired",
       },
     });

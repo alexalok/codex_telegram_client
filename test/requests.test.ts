@@ -30,6 +30,7 @@ test("S15_approval_once_questions_aggregate_and_secret_never_persists", async ()
     assert.ok(topic);
     const message = {
       message_id: JSON.parse(row.message_ids)[0],
+      is_topic_message: true,
       message_thread_id: topic.message_thread_id ?? 0,
       date: 1,
       chat: { id: -100 },

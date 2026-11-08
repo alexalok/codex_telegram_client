@@ -198,6 +198,10 @@ export class Store {
   }
   prune(now = Date.now()): void {
     this.transaction(() => {
+      this.run(
+        "DELETE FROM sync_state WHERE key LIKE 'settings:%' AND COALESCE(json_extract(value,'$.createdAt'),0)<?",
+        now - 7 * 86400000,
+      );
       const ids = this.all<{ update_id: number }>(
         "SELECT update_id FROM updates u WHERE state IN ('processed','skipped') AND received_at<? AND NOT EXISTS (SELECT 1 FROM input_updates l JOIN inputs i ON i.id=l.input_id WHERE l.update_id=u.update_id AND (i.state IN ('assembling','pending','in_flight') OR (i.state='uncertain' AND NOT EXISTS (SELECT 1 FROM sends WHERE owner_kind='notice' AND owner_id='uncertain:'||i.id AND state='done'))))",
         now - 7 * 86400000,

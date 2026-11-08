@@ -34,6 +34,7 @@ test("S9_voice_transcript_is_italic_before_start_and_audio_is_not_model_input", 
       update_id: 1,
       message: {
         message_id: 1,
+        is_topic_message: true,
         message_thread_id: 40,
         date: 1,
         chat: { id: -100 },
@@ -74,6 +75,7 @@ test("S9_long_transcript_display_is_bounded_and_model_receives_full_text", async
       update_id: 1,
       message: {
         message_id: 1,
+        is_topic_message: true,
         message_thread_id: 40,
         date: 1,
         chat: { id: -100 },

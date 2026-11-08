@@ -6,6 +6,7 @@ import { harness } from "./helpers/harness.js";
 
 const message = (id: number, text?: string) => ({
   message_id: id,
+  is_topic_message: true,
   message_thread_id: 40,
   date: Math.floor(Date.now() / 1000),
   chat: { id: -100 },
@@ -164,6 +165,7 @@ test("S21_general_cwd_override_is_per_user_and_manual_topics_ignore_it", async (
     ] as const) {
       const m = {
         ...message(id, "hi"),
+        is_topic_message: false,
         message_thread_id: 1,
         from: { id: user },
       };
