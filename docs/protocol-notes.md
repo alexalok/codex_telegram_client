@@ -101,3 +101,19 @@ identifier `gpt-4o-transcribe`. The Realtime transcription WebSocket
 - `codex app-server generate-json-schema --out <dir>` writes matching JSON Schema.
 - Node 24.21 on the host (`node:sqlite` available).
 
+
+## Used but not yet exercised
+
+- `serverRequest/resolved` notification: present in the notification list; semantics
+  (which side resolved, whether it fires for requests answered by another client)
+  not yet observed.
+- Delivery scope of `thread/started`, `thread/archived`, `thread/name/updated`,
+  `thread/status/changed`: not yet established whether they are broadcast to every
+  connection or only to connections subscribed to the thread.
+- Whether a thread created by `thread/start` without any turn appears in `thread/list`.
+- Whether `clientUserMessageId` from `turn/start` is echoed on the `userMessage` item.
+- Whether pending server requests are re-issued to a new connection on `thread/resume`.
+- What `initialize` returns (server version or capabilities).
+
+Each is listed against the work item in the technical task that verifies it.
+
