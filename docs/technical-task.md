@@ -1,6 +1,6 @@
 # codex_telegram_client — Technical Task
 
-Status: draft v5, under review. Implementation has not started.
+Status: draft v6, under review. Implementation has not started.
 
 ## 1. Purpose
 
@@ -192,13 +192,21 @@ mapped, non-orphaned thread that `thread/loaded/list` shows loaded while not
 subscribed — except threads this client unsubscribed for idleness, which are
 resumed only when the loaded entry shows runtime status `active` or a
 `thread/status/changed` to `active` arrives (if §15.2 shows those are global).
-After any resume the client reads `thread/turns/list` and runs `finalizeItem` (§9.2)
-for turns completed after the row's `last_activity_at` that have no finalized
-`rendered_items` row, so a turn that ran and finished between ticks still appears
-in the topic. `codex.unsubscribe_idle_hours` defaults to 0 (never unsubscribe) and
-exists for operators who find, from the §15.2 pinning check, that subscriptions
-hold threads in memory. *Verify (§15.2):* `thread/resume` on a loaded thread is
-side-effect free; whether a subscription pins the thread.
+
+`topics.last_activity_at` is the completion time of the last turn the client
+finalized or deliberately skipped; `mapThread` (§6.4) sets it to the thread's
+latest turn, so history is never replayed. After any resume the client reads
+`thread/turns/list`; among turns completed after `last_activity_at` that were not
+started from Telegram (those are recovered by §9.8), it runs `finalizeItem` (§9.2)
+for the latest one only and, if more were skipped, posts one line "N earlier
+turns ran elsewhere and are not shown"; `last_activity_at` advances to the latest.
+This keeps a turn that ran between ticks visible without mirroring transcripts
+(§2 non-goal) or flooding the send budget after downtime.
+
+`codex.unsubscribe_idle_hours` defaults to 0 (never unsubscribe) and exists for
+operators who find, from the §15.2 pinning check, that subscriptions hold threads
+in memory. *Verify (§15.2):* `thread/resume` on a loaded thread is side-effect free;
+whether a subscription pins the thread.
 
 ## 6. Topics and threads
 
@@ -276,19 +284,24 @@ the row id so they exist before the thread does.
   pending). `forum_topic_reopened` → the reverse. Service messages whose `from` is the
   bot are ignored; "not modified" errors count as success.
 - **Orphaning** has two causes with different consequences, both ending in the
-  same row shape: the thread id moves to `former_thread_id`, `thread_id` becomes
-  `NULL`, `orphaned=1`, and the row is skipped by rendering, sync and the loaded-list
-  diff. (1) *Topic deleted in Telegram* (not reported by Telegram; detected when a
-  send fails with "message thread not found"): if `sync.archive_on_topic_deleted`
-  (default true) the thread is archived through the normal intent path, and the
-  resulting `thread/archived` is absorbed by the tombstone rule below.
-  (2) *Thread absent in Codex* (§6.6 step 4): the topic is closed; nothing is sent
-  to the daemon, since there is no thread to archive.
+  same row shape, written in one transaction: the thread id moves to
+  `former_thread_id`, `thread_id` becomes `NULL`, `orphaned=1`, `orphan_cause` and
+  `orphaned_at` are set, and the row is skipped by rendering, discovery and the
+  loaded-list diff. (1) *Topic deleted in Telegram* (not reported by Telegram;
+  detected when a send fails with "message thread not found"): if
+  `sync.archive_on_topic_deleted` (default true) the same transaction writes
+  `desired_archived=true` from telegram, and §6.6 step 1 applies unapplied intents
+  on orphaned rows against `former_thread_id`, so a failed or interrupted
+  `thread/archive` is retried like any other intent. The resulting `thread/archived`
+  is absorbed by the tombstone rule below. (2) *Thread absent in Codex* (§6.6
+  step 4): the topic is closed; nothing is sent to the daemon.
   Tombstone rule: notifications for a `former_thread_id` (`thread/archived`,
   `thread/name/updated`, `thread/status/changed`, `thread/closed`) are ignored.
-  Recreation happens only through `mapThread` (§6.4) on `thread/unarchived`,
-  `turn/started`, or discovery, and rows with a `former_thread_id` are exempt from
-  the discovery cutoff. The file registry is per thread, so old `/get` commands
+  Recreation happens only through `mapThread` (§6.4), and only on evidence of
+  activity after the deletion: discovery when `recencyAt > orphaned_at`,
+  `thread/unarchived`, or `turn/started` if §15.2 shows that notification is global
+  (orphaned rows are not subscribed, so otherwise discovery is the mechanism and
+  its latency applies). The file registry is per thread, so old `/get` commands
   keep working in the new topic, and the former topic's inbox and outbox stay
   deliverable (§9.6). `/sync` and `/status` list orphaned rows.
 - A message in a closed topic gets "this chat is archived; reopen the topic to
@@ -301,15 +314,17 @@ the row id so they exist before the thread does.
   (a `former_thread_id` match bypasses the filters, since the group already had
   it). It inserts `(thread_id, creating_topic)`, calls `createForumTopic` through a
   `sends` row named from `thread.name` or the first 40 characters of `preview` (≤ 128),
-  sets `ready`, `thread/resume`s, posts the `preview` quoted and labelled by source
-  (§6.7), and for a recreated thread adds one line "topic recreated; the previous
-  one was deleted".
+  sets `ready` with `last_activity_at` = the thread's latest turn completion (so §5.5
+  replays nothing from history), `thread/resume`s, posts the `preview` quoted and
+  labelled by source (§6.7), and for a recreated thread adds one line "topic
+  recreated; the previous one was deleted".
 - `thread/started` is buffered while any `thread/start` from this client is
   outstanding (its response handler stores the thread id first). Then: if the id
   is mapped, nothing; otherwise `mapThread`.
-- `thread/unarchived` or `turn/started` for an unmapped thread (including a
-  `former_thread_id`) → `mapThread`, then normal handling. For a mapped thread
-  `thread/unarchived` → `desired_archived=false` from codex, `reopenForumTopic`.
+- `thread/unarchived` for an unmapped thread (including a `former_thread_id`) →
+  `mapThread`, then normal handling; for a mapped thread → `desired_archived=false`
+  from codex, `reopenForumTopic`. `turn/started` for an unmapped thread → `mapThread`
+  only if §15.2 shows the notification is global; it cannot otherwise arrive.
 - `thread/name/updated` → if different from the confirmed Telegram name:
   `desired_name` from codex, `editForumTopic`, `name_source=codex`. This is how a
   provisional General title becomes Codex's title (subject to §3.8).
@@ -332,8 +347,13 @@ the feature.
 either *partial* (the default) or *complete* (every `sync.full_scan_every_ticks`
 ticks, default 10, plus startup, reconnect and `/sync`). Every `thread/list` call
 passes explicit filters: `modelProviders: []` (all providers, so threads recorded
-under a previous provider configuration are not invisible), `sourceKinds` from
-`sync.include_sources`, `sortKey: "recency_at"`, `sortDirection: "desc"`, `limit: 100`.
+under a previous provider configuration are not invisible), `sourceKinds` set to
+**every** value of the generated `ThreadSourceKind` union (omitting it would hide
+non-interactive kinds, and a narrowed `sync.include_sources` must not hide threads
+mapped earlier or recreated former threads), `sortKey: "recency_at"`,
+`sortDirection: "desc"`, `limit: 100`. `sync.include_sources` and
+`sync.include_cwd_prefixes` are applied in exactly one place: `mapThread`'s
+preconditions.
 
 1. Finish intents: rows in `creating_topic` (retry per §6.3 within the `sends`
    attempt limit), inputs in `assembling` (resume assembly), rows with
@@ -341,14 +361,15 @@ under a previous provider configuration are not invisible), `sourceKinds` from
    a persisted opener input (process it), rows in `creating_thread` (if a thread id
    was stored, continue; if not, the input returns to `pending` and a possible
    duplicate thread is found by discovery and gets its own topic), and unapplied
-   `desired_name` / `desired_archived` values (re-issue the RPC or Bot API call).
+   `desired_name` / `desired_archived` values (re-issue the RPC or Bot API call;
+   for orphaned rows the RPC targets `former_thread_id` and no Bot API call is made).
 2. Discovery: page the non-archived list; threads with `recencyAt` (or `createdAt`
-   when null) after `sync_state.discovery_cutoff`, or matching a `former_thread_id`,
-   that are unmapped and pass the filters go to `mapThread` (§6.4). On a partial
-   tick paging stops once a page is entirely older than the cutoff. The cutoff
-   is set on first run from `sync.backfill` (`none`: now, `all`: 0, or a duration) and
-   never moves. Archived threads are not discovered: a thread the group never
-   saw does not get a closed topic (D7).
+   when null) after `sync_state.discovery_cutoff` that are unmapped go to `mapThread`
+   (§6.4), as do threads matching a `former_thread_id` whose `recencyAt` is after
+   that row's `orphaned_at`. On a partial tick paging stops once a page is entirely
+   older than the cutoff. The cutoff is set on first run from `sync.backfill`
+   (`none`: now, `all`: 0, or a duration) and never moves. Archived threads are not
+   discovered: a thread the group never saw does not get a closed topic (D7).
 3. State: every mapped `ready` thread seen in a list page is compared with its
    confirmed state — seen in the archived list while confirmed non-archived →
    handle as `thread/archived`; seen in the non-archived list while confirmed
@@ -466,22 +487,21 @@ transaction just before the call) → `sent | uncertain | failed`.
   `sent` with `turn_id`; for `queue`, read `thread/queue/list` for a `QueuedSubmission` with
   our `clientUserMessageId` → `sent`, and also check `thread/turns/list` in case the queue
   already started it.
-- Automatic retry is allowed only when `turns.retry_uncertain = true`, which the
-  operator may set after §15.6 has confirmed two daemon properties: `clientId`
-  echoes `clientUserMessageId`, and the `userMessage` item is recorded before the
-  `turn/start` / `turn/steer` / `thread/queue/add` response is sent (so once the
-  daemon is reachable again and the thread is idle, absence from history and
-  queue is conclusive). Under that setting, if nothing matches and the thread is
-  idle on two reads 5 s apart: retry exactly once with the same
+- Default (`turns.retry_uncertain = false`): no automatic retry; the row stays
+  `uncertain` and the user is told "I can't tell whether this reached Codex; resend
+  if needed".
+- Opt-in (`turns.retry_uncertain = true`): if nothing matches and the thread is
+  idle on two reads 5 s apart, retry exactly once with the same
   `clientUserMessageId` (`attempts` becomes 2; a `steer` is retried as `turn/start`
   because the original turn is over) and post "re-sent after a connection
-  loss". A second unconfirmed outcome → `failed` with a notice.
-- Otherwise (setting off, the thread is running, or `attempts` is already 2): no
-  automatic retry; the row stays `uncertain` and the user is told "I can't tell
-  whether this reached Codex; resend if needed".
+  loss"; a second unconfirmed outcome → `failed` with a notice. This option
+  accepts a residual risk of duplicate execution: even if §15.6 confirms that the
+  daemon records the user message before responding, a handler from the dropped
+  connection may still be pending when the new connection sees the thread idle.
+  The option is for operators who prefer an occasional duplicate turn to asking
+  for a resend; D8 records the default.
 
 Text comparison never decides delivery. Queue operations follow the same rules.
-D8 records why the default is off.
 
 ## 8. Voice transcription
 
@@ -625,29 +645,42 @@ entity cannot contain spaces, dots or hyphens, and tapping `/get` in
 something (`sendMessage`, `sendDocument`, `sendPhoto`, `forwardMessages`,
 `createForumTopic`) is a `sends` row owned by the unit that can regenerate it:
 `owner_kind ∈ {final_item, output_media, topic_create, topic_forward, notice,
-transcript, progress, request}` with `owner_id` and a `seq` for owners that send
-several messages; `UNIQUE(owner_kind, owner_id, seq)` means a logical send can
-never get a second row. The owner row references `sends.id` before the call is
+transcript, progress, request, get_reply}` with `owner_id` and a `seq` for owners
+that send several messages; `UNIQUE(owner_kind, owner_id, seq)` means a logical
+send can never get a second row. Owners whose data lives in another table
+(`final_item` → `rendered_items`, `output_media`, `topic_*` → `topics`, `request` →
+`server_requests`) regenerate from it; the small owners (`notice`, `transcript`,
+`get_reply`, `progress`) store their text and target in `sends.payload` so a restart
+can replay them verbatim. The owner row references `sends.id` before the call is
 made. States: `pending` (row created, call not made) → `in_flight` (`attempts += 1` in
 the same transaction, just before the call) → `done` (result persisted on the
 row) | `failed`. Edits (`editMessageText`) are idempotent and do not use `sends`.
-Recovery (§5.4 step 4) treats daemon completion of a turn and delivery of its
-output as different facts: a turn can be `completed` while its final answer is
-still `pending`.
 
-- `sends` in `pending` or `in_flight`: re-run the **owner** (the `finalizeItem` call, the
-  `output_media` row, the §6.3 step, the notice) with the same row; `in_flight` with
-  `attempts ≥ 2` → `failed` instead, and the owner decides what remains (a final
-  item posts nothing more; a topic creation stays in `creating_topic` for `/sync`).
-  The `in_flight` retry is the one place a duplicate can arise.
+Turn completion is recorded in one transaction: `turns.completed_at`, `status`, and
+`finalize_pending=1` when the status is `completed` and nothing of the turn has been
+finalized yet. `finalizeItem` clears `finalize_pending` in the transaction that
+sets `rendered_items.finalized_at` (or immediately, if the turn produced no agent
+message). Recovery (§5.4 step 4) therefore treats daemon completion of a turn
+and delivery of its output as different facts:
+
+- `sends` in `pending` or `in_flight`: re-run the **owner** with the same row;
+  `in_flight` with `attempts ≥ 2` → `failed` instead, and the owner decides what
+  remains (a final item posts nothing more; a topic creation stays in
+  `creating_topic` for `/sync`). The `in_flight` retry is the one place a duplicate
+  can arise.
 - `output_media` not terminal → run or finish its delivery.
 - `inputs` not terminal → §7.8.
-- `turns` without `completed_at`, and `rendered_items` without `finalized_at` whose
-  turn is completed (covers a crash with the final edit still queued): after
-  `thread/resume`, read `thread/turns/list` and `thread/items/list`, run `finalizeItem`
-  for the final item (compare by item id and `last_text_hash`, edit or post as
-  needed), mark the turn as the daemon reports; then release buffered live
-  notifications for the thread.
+- `turns` with `finalize_pending=1` (covers a crash after completion but before any
+  output row existed, and a crash with the final edit still queued): after
+  `thread/resume`, read `thread/turns/list` and `thread/items/list`, run `finalizeItem` for
+  the final item (compare by item id and `last_text_hash`, edit or post as needed).
+- `turns` without `completed_at`: after `thread/resume`, if the daemon reports the turn
+  completed, record completion as above and finalize; if it is still running,
+  attach to it — streaming continues into the existing `rendered_items`
+  placeholder and `finalizeItem` waits for the normal triggers — nothing is
+  finalized early.
+
+Then release buffered live notifications for the thread.
 
 Guarantee: at most one duplicate per `sends` row over any sequence of restarts; a
 final answer is never dropped without a durable record. A `failed` send is
@@ -663,14 +696,19 @@ approve for session where the type permits, decline), permission approvals offer
 the profile/scope choices from the request. `item/tool/requestUserInput` renders one
 message per question following the generated question type: `options` as buttons
 (numbered buttons for long labels), `options = null` or `isOther` → free text accepted
-as a reply to that question message, `isSecret` → reply only, deleted after it is
-read, never echoed, and held in memory only (a restart before all answers are in
-makes the request stale). Non-secret answers are stored per question in
-`server_request_answers`; the aggregate response is sent when every question is
-answered; a plain topic message is always a steer. Callbacks and replies are
-checked against `allowed_user_ids`. Resolution is atomic per question; later taps
-get "already answered". `mcpServer/elicitation/request` is answered with the
-schema's decline/cancel result; `item/tool/call`, `attestation/generate` and
+as a reply to that question message, `isSecret` → reply only. Secret replies never
+reach disk: the poller checks each incoming update, before journaling it, against
+the message ids of open secret questions (from `server_requests`, so the check
+survives restarts) and journals a redacted copy (text replaced by a marker,
+`state = processed`); the answer is held in memory, the Telegram reply is deleted
+after it is read, and it is never echoed. A restart before all answers are in
+makes the request stale and the question is asked again if the daemon re-issues
+it. Non-secret answers are stored per question in `server_request_answers`; the
+aggregate response is sent when every question is answered; a plain topic
+message is always a steer. Callbacks and replies are checked against
+`allowed_user_ids`. Resolution is atomic per question; later taps get "already
+answered". `mcpServer/elicitation/request` is answered with the schema's
+decline/cancel result; `item/tool/call`, `attestation/generate` and
 `account/chatgptAuthTokens/refresh` get JSON-RPC `-32601`. Open requests are marked
 `stale` on disconnect and at startup; their keyboards are replaced by "expired —
 answer in the Codex app or use /stop". If §15.9 shows the daemon re-issues them
@@ -684,19 +722,24 @@ ignored; for General openers the target is the forwarded copy.
 9.11 Update journal and downtime drain. Every `getUpdates` result is written to
 `updates(update_id PK, json, received_at, state)` in the same transaction that
 advances `last_update_id` and `last_poll_at`; nothing is acknowledged to Telegram that
-is not on disk. Processing reads rows in state `new` in order and marks them
-`processed` or `skipped`; a row already linked through `input_updates` resumes its
-input instead of being processed again. Pruning removes only `processed` and
-`skipped` rows older than 7 days together with their `input_updates` rows (there is
-no SQL foreign key); unfinished work is kept regardless of age. At startup
-(§5.4 step 2) polling is paged until empty before anything is sent. Among the
-updates fetched by that drain, service updates are applied as desired-state
-intents and content updates dated before process start minus 5 s are marked
-`skipped` and counted per topic; one notice per affected topic is posted after
-step 6 ("3 messages between 14:02 and 14:20 were not processed; resend what is
-still relevant"); if `last_poll_at` is older than 24 hours the notice says the
-count is a lower bound. Drained content dated after that point, and every row
-that was already in the journal at startup, is processed in step 7.
+is not on disk (secret replies are journaled redacted, §9.9). Processing is
+serial **per topic**: journal rows are dispatched by `message_thread_id` (General is
+its own key) to one worker each, so a 20 MB download or a transcription in one
+topic never delays another, while within a topic a start always precedes the
+steer that followed it; service updates and callbacks go through the same
+per-topic worker so they stay ordered against messages. A row already linked
+through `input_updates` resumes its input instead of being processed again; rows
+end as `processed` or `skipped`. Pruning removes only `processed` and `skipped` rows
+older than 7 days together with their `input_updates` rows (there is no SQL
+foreign key); unfinished work is kept regardless of age. At startup (§5.4 step 2)
+polling is paged until empty before anything is sent. Among the updates fetched
+by that drain, service updates are applied as desired-state intents and content
+updates dated before process start minus 5 s are marked `skipped` and counted per
+topic; one notice per affected topic is posted after step 6 ("3 messages between
+14:02 and 14:20 were not processed; resend what is still relevant"); if
+`last_poll_at` is older than 24 hours the notice says the count is a lower bound.
+Drained content dated after that point, and every row that was already in the
+journal at startup, is processed in step 7.
 
 ## 10. Configuration
 
@@ -778,7 +821,7 @@ users, icon ids, and the voice endpoint with a 1 s silent clip.
 ## 12. Data model
 
 SQLite at `<state_dir>/state.db`, WAL, numbered migrations. Subscription state
-(§5.5) is in memory only.
+(§5.5) and secret answers (§9.9) are in memory only.
 
 ```
 topics        id INTEGER PK, thread_id TEXT UNIQUE NULL, former_thread_id TEXT NULL,
@@ -787,9 +830,9 @@ topics        id INTEGER PK, thread_id TEXT UNIQUE NULL, former_thread_id TEXT N
               desired_name TEXT NULL, desired_name_from TEXT NULL, desired_name_applied_at INTEGER NULL,
               desired_archived INTEGER NULL, desired_archived_from TEXT NULL, desired_archived_applied_at INTEGER NULL,
               opener_input_id INTEGER NULL, forwarded_message_ids TEXT NULL, opener_deleted INTEGER DEFAULT 0,
-              orphaned INTEGER DEFAULT 0, orphan_cause TEXT NULL, missing_ticks INTEGER DEFAULT 0,
-              existence_check_pending INTEGER DEFAULT 0, existence_check_flagged_at INTEGER NULL,
-              last_activity_at INTEGER, created_at, updated_at
+              orphaned INTEGER DEFAULT 0, orphan_cause TEXT NULL, orphaned_at INTEGER NULL,
+              missing_ticks INTEGER DEFAULT 0, existence_check_pending INTEGER DEFAULT 0,
+              existence_check_flagged_at INTEGER NULL, last_activity_at INTEGER NULL, created_at, updated_at
 sync_state    key TEXT PK, value TEXT       -- discovery_cutoff, last_reconcile_at, last_full_scan_tick,
                                             -- last_update_id, last_poll_at
 user_prefs    user_id INTEGER PK, pending_cwd TEXT NULL
@@ -799,10 +842,12 @@ inputs        id INTEGER PK, topic_id INTEGER, user_id INTEGER, operation TEXT, 
               created_at, sent_at NULL
 input_updates update_id INTEGER PK, input_id INTEGER, message_id INTEGER
 sends         id INTEGER PK, owner_kind TEXT, owner_id TEXT, seq INTEGER, topic_id INTEGER NULL,
-              attempts INTEGER DEFAULT 0, state TEXT, result TEXT NULL (JSON: message ids / topic id),
-              created_at, finished_at NULL, UNIQUE(owner_kind, owner_id, seq)
+              payload TEXT NULL (JSON, small owners only), attempts INTEGER DEFAULT 0, state TEXT,
+              result TEXT NULL (JSON: message ids / topic id), created_at, finished_at NULL,
+              UNIQUE(owner_kind, owner_id, seq)
 turns         turn_id TEXT PK, thread_id TEXT, started_by TEXT, mode TEXT (phase | fallback),
-              progress_message_id INTEGER NULL, started_at, completed_at NULL, status TEXT NULL
+              progress_message_id INTEGER NULL, started_at, completed_at NULL, status TEXT NULL,
+              finalize_pending INTEGER DEFAULT 0
 rendered_items item_id TEXT PK, thread_id, turn_id, send_ids TEXT (JSON), message_ids TEXT (JSON),
               last_text_hash TEXT, revision INTEGER, finalized_at INTEGER NULL
 output_media  id INTEGER PK, item_id TEXT, path TEXT, kind TEXT, send_id INTEGER NULL, message_id INTEGER NULL, state TEXT
@@ -810,7 +855,7 @@ files         file_id INTEGER PK, thread_id, path, content_key TEXT, size, slug,
               first_message_id, created_at, UNIQUE(thread_id, path, content_key), UNIQUE(thread_id, slug)
 inbox_files   id INTEGER PK, topic_id, message_id, path, size, created_at
 server_requests local_id INTEGER PK, thread_id, turn_id, rpc_id TEXT, method TEXT, params TEXT (JSON),
-              message_ids TEXT (JSON), state TEXT, created_at, resolved_at NULL
+              message_ids TEXT (JSON), secret_message_ids TEXT (JSON), state TEXT, created_at, resolved_at NULL
 server_request_answers request_local_id INTEGER, question_id TEXT, answer TEXT, PRIMARY KEY(request_local_id, question_id)
 ```
 
@@ -904,7 +949,11 @@ with a budget model calibrated by §15.4; fault injection where stated.
 3. Start a thread in the app → topic appears; a turn from the app → quoted prompt
    labelled "app"; archive in the app → topic closes; unarchive → reopens. Open an
    old mapped thread in the app and run a 30 s turn between reconcile ticks →
-   the answer appears in the topic after the next tick's resume.
+   the answer appears in the topic after the next tick's resume. Run three app
+   turns on a loaded thread while the client is down → on restart only the latest
+   answer is posted plus "2 earlier turns ran elsewhere and are not shown". With
+   `backfill = "all"` and 200 historical threads → topics are created, no
+   historical turn is posted.
 4. Close a topic in Telegram → `thread/archive`; reopen → `thread/unarchive`; the bot's
    own close does not trigger a second archive. Closing a `pending_thread` topic
    makes no daemon call.
@@ -953,8 +1002,12 @@ with a budget model calibrated by §15.4; fault injection where stated.
     once by editing the placeholder. Kill between `sendMessage` and persisting its
     result → at most one duplicate. Kill after `turn/completed` with the final answer
     still `pending` in `sends` → delivered on restart. Kill after `turn/completed` with
-    the placeholder's final edit still queued → the edit is applied on restart. A
-    send failing twice → `failed`, visible in `/status`, nothing silently dropped.
+    the placeholder's final edit still queued → the edit is applied on restart.
+    Kill after `completed_at` is persisted and before any `rendered_items` or `sends` row
+    exists (fallback-mode answer) → `finalize_pending` drives finalization on restart.
+    Restart while the daemon still reports the turn running → nothing finalized,
+    streaming reattaches to the placeholder. A send failing twice → `failed`,
+    visible in `/status`, nothing silently dropped.
 18. Daemon restarts → reconnect, `in_flight` inputs resolved against
     `thread/turns/list` (and `thread/queue/list` for queued ones), no duplicate turn.
     With `retry_uncertain = false` (default) and no match → "resend if needed"
@@ -975,10 +1028,19 @@ with a budget model calibrated by §15.4; fault injection where stated.
     start, and they are not skipped because they were already journaled); a
     message that arrives during the downtime is skipped and counted.
 23. Delete a topic in Telegram → next send orphans the row and archives the thread;
-    the resulting `thread/archived` creates nothing; unarchive in the app → a fresh
-    topic is created with the "recreated" line, and an old `/get` command in it
-    delivers the file; a file from the former topic's inbox mentioned by Codex →
-    delivered.
+    the resulting `thread/archived` creates nothing; a crash between orphaning and the
+    `thread/archive` response → the intent is re-issued against `former_thread_id` on
+    restart. Unarchive in the app → a fresh topic is created with the "recreated"
+    line, and an old `/get` command in it delivers the file; a file from the former
+    topic's inbox mentioned by Codex → delivered. With
+    `archive_on_topic_deleted = false` and no activity after the deletion → the next
+    complete scan recreates nothing; a new turn on the thread → recreated.
+24. A secret `requestUserInput` answered by reply → the journal row is redacted, the
+    reply is deleted, the answer is not in any table. Narrow `include_sources` to
+    `["appServer"]` after a CLI thread was mapped → its archive state is still
+    reconciled and `thread/read` is not called for it every tick. A 20 MB document
+    in topic A and a text message in topic B at the same time → B's turn starts
+    before A's download finishes.
 
 ## 17. Open decisions
 
@@ -996,6 +1058,7 @@ with a budget model calibrated by §15.4; fault injection where stated.
   topics.
 - D8 Automatic re-send of an input whose delivery is uncertain is off by default
   (`turns.retry_uncertain`). The daemon offers correlation (`clientId`) but no
-  documented idempotency, so a retry can duplicate a turn; the default favours
-  asking the user to resend. The option exists for operators who have confirmed
-  the §15.6 recording property on their daemon version.
+  idempotency or draining guarantee for requests from a dropped connection, so a
+  retry can duplicate a turn even after the §15.6 checks pass; the default
+  favours asking the user to resend, and the option is documented as accepting
+  that residual risk.
