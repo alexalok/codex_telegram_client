@@ -115,9 +115,10 @@ export class Sender {
     messageId: number,
     revision: number,
     params: Record<string, unknown>,
+    lane: 1 | 3 = 3,
   ): Promise<void> {
     await this.queue.add({
-      lane: 3,
+      lane,
       bucket: "edits",
       key: `message:${messageId}`,
       revision,

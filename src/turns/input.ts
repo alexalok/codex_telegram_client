@@ -13,6 +13,7 @@ import {
   queueList,
 } from "../codex/protocol.js";
 import type { Config } from "../config/index.js";
+import { escapeHtml, truncateText } from "../render/index.js";
 import type { Store } from "../store/index.js";
 import type { Sync, Topic } from "../sync/index.js";
 import type { Sender } from "../telegram/sender.js";
@@ -414,7 +415,7 @@ export class Inputs {
           params: {
             message_thread_id: topic.message_thread_id ?? undefined,
             reply_parameters: { message_id: message.message_id },
-            text: `<i>${escapeHtml(transcript)}</i>`,
+            text: `<i>${escapeHtml(truncateText(transcript, 4090))}</i>`,
             parse_mode: "HTML",
           },
           lane: 2,
@@ -718,10 +719,4 @@ export class Inputs {
       itemsView: "full",
     });
   }
-}
-function escapeHtml(text: string): string {
-  return text
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
 }

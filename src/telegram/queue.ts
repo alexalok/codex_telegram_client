@@ -108,7 +108,7 @@ export class SendQueue {
           if (error instanceof BotError && error.code === 429) {
             this.pausedUntil =
               this.clock.now() + Math.max(1, error.retryAfter) * 1000;
-            this.jobs.push(entry);
+            this.jobs.unshift(entry);
           } else entry.reject(error);
         }
       }

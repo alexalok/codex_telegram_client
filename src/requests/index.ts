@@ -4,6 +4,7 @@ import type { CommandExecutionApprovalDecision } from "../codex/generated/v2/Com
 import type { PermissionsRequestApprovalParams } from "../codex/generated/v2/PermissionsRequestApprovalParams.js";
 import type { ToolRequestUserInputParams } from "../codex/generated/v2/ToolRequestUserInputParams.js";
 import type { Config } from "../config/index.js";
+import { truncateText } from "../render/index.js";
 import { KeyedWorkers, type Store } from "../store/index.js";
 import type { Sync } from "../sync/index.js";
 import type { Sender } from "../telegram/sender.js";
@@ -25,6 +26,7 @@ interface Choice {
   response?: unknown;
   question?: string;
   answer?: string;
+  number?: number;
 }
 export class Requests {
   private secrets = new Map<string, string>();
@@ -105,7 +107,8 @@ export class Requests {
         ).questions.flatMap((q) =>
           q.isSecret
             ? []
-            : (q.options ?? []).map((option) => ({
+            : (q.options ?? []).map((option, index) => ({
+                number: index + 1,
                 label: option.label,
                 question: q.id,
                 answer: option.label,
@@ -142,15 +145,18 @@ export class Requests {
     const topic = this.sync.byThread(threadId);
     if (!topic || topic.orphaned) return;
     const old = this.store.get<RequestRow>(
-      "SELECT * FROM server_requests WHERE rpc_id=? AND thread_id=? ORDER BY local_id DESC LIMIT 1",
+      "SELECT * FROM server_requests WHERE rpc_id=? AND thread_id=? AND method=? AND turn_id=? AND json_extract(params, '$.itemId') IS ? ORDER BY local_id DESC LIMIT 1",
       JSON.stringify(request.id),
       threadId,
+      request.method,
+      String(p.turnId ?? ""),
+      typeof p.itemId === "string" ? p.itemId : null,
     );
     let id: number;
     if (old?.state === "stale") {
       id = old.local_id;
       this.store.run(
-        "UPDATE server_requests SET params=?,state='open' WHERE local_id=?",
+        "UPDATE server_requests SET params=?,state='open',resolved_at=NULL WHERE local_id=?",
         JSON.stringify(p),
         id,
       );
@@ -199,14 +205,19 @@ export class Requests {
           ? []
           : [
               {
-                text: choice.label.length > 30 ? `${index + 1}` : choice.label,
+                text:
+                  choice.label.length > 30
+                    ? `${choice.number ?? index + 1}`
+                    : choice.label,
                 callback_data: `a:${id}:${index}`,
               },
             ],
       );
       const params = {
         message_thread_id: topic.message_thread_id,
-        text: prompt.text,
+        text: prompt.secret
+          ? `${truncateText(prompt.text.slice(0, -SECRET_MARKER.length), 4095 - SECRET_MARKER.length)}\n${SECRET_MARKER}`
+          : truncateText(prompt.text, 4096),
         reply_markup: {
           inline_keyboard: prompt.secret ? [] : buttons.map((b) => [b]),
         },
@@ -256,7 +267,7 @@ export class Requests {
         "SELECT * FROM server_requests WHERE local_id=?",
         id,
       );
-      let text = "already answered";
+      let text = !row || row.state === "stale" ? "expired" : "already answered";
       if (row?.state === "open") {
         const ids = JSON.parse(row.message_ids) as number[];
         if (!ids.includes(callback.message?.message_id ?? -1))
@@ -439,6 +450,7 @@ export class Requests {
       const topic = row.thread_id
         ? this.sync.byThread(row.thread_id)
         : undefined;
+      let expired = true;
       for (const id of JSON.parse(row.message_ids) as number[])
         try {
           await this.sender.edit(topic?.id ?? null, id, Date.now(), {
@@ -446,8 +458,15 @@ export class Requests {
             reply_markup: { inline_keyboard: [] },
           });
         } catch (error) {
+          expired = false;
           console.error("Expire request failed", row.local_id, error);
         }
+      if (expired)
+        this.store.run(
+          "UPDATE server_requests SET resolved_at=? WHERE local_id=? AND state='stale'",
+          Date.now(),
+          row.local_id,
+        );
     }
   }
   resolved(rpcId: number | string): void {

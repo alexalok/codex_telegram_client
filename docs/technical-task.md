@@ -635,13 +635,17 @@ under us — copy once more and use the copy's hash; then rename the copy into
 `outbox/<file_id>/<basename>` and insert the row with its slug in one transaction.
 The stored `content_key` is always the hash of the bytes in the snapshot. Files
 over the limit get `content_key = stat:<size>:<mtime_ns>`, `snapshot_path NULL`, and
-`/get` answers "too large for Telegram".
+`/get` answers "too large for Telegram". If classification, copying, hashing, or
+registration fails, keep the reference as a code span and continue rendering the
+other references and final answer.
 
 Slug: `path.parse(basename)` → `name`, `ext`; lower-case, map `[^a-z0-9]` → `_`, collapse
-`_` runs; `ext` is cut to 8 characters; `name` with fewer than two alphanumerics
+`_` runs and trim leading/trailing `_`; `ext` is cut to 8 characters and trimmed
+again; `name` with fewer than two alphanumerics
 becomes `file`. Candidates are `<name>_<ext>`, then `<name>_<n>_<ext>` for `n = 1, 2, …`
 (without `_<ext>` when there is none); for each candidate `name` is truncated to
-`32 − len("/get_") − len(suffix)` using that candidate's actual suffix; the first
+`32 − len("/get_") − len(suffix)` using that candidate's actual suffix, then any
+trailing `_` created by truncation is trimmed before joining the suffix; the first
 candidate unique in the thread wins; if the budget for `name` drops below 2 the
 slug is `file_<file_id>`. `report.pdf` → `report_pdf`; same path, new content →
 `report_1_pdf`.
@@ -650,7 +654,8 @@ slug is `file_<file_id>`. `report.pdf` → `report_pdf`; same path, new content 
 as a reply to the command, with the original basename as the upload file name
 and a caption carrying the full original path as a code span, the snapshot size
 and the time it was captured (for example `/home/u/proj/out/report.pdf` · 1.2 MB ·
-captured 14:02), so the user can see which file and which version arrived even
+captured 14:02, using local HH:MM and human-readable size), so the user can see
+which file and which version arrived even
 though the command itself is a slug. Bytes other than the snapshot are never
 sent through an old command; a missing snapshot answers "unavailable" and still
 names the full path. The registry is per thread, which is per

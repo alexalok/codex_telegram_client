@@ -4,6 +4,7 @@ import type { ServerNotification } from "../src/codex/generated/ServerNotificati
 import type { Thread } from "../src/codex/generated/v2/Thread.js";
 import type { ThreadItem } from "../src/codex/generated/v2/ThreadItem.js";
 import type { Turn } from "../src/codex/generated/v2/Turn.js";
+import { Files } from "../src/files/index.js";
 import { renderMarkdown, stripHtml } from "../src/render/index.js";
 import { Sync } from "../src/sync/index.js";
 import { Outputs } from "../src/turns/output.js";
@@ -831,7 +832,7 @@ test("Progress keeps only eight actions, throttles streaming, and collapses afte
       threadId: "thread",
       turn: turn("t", [agent("a", "Final")]),
     });
-    assert.equal(h.botCalls.at(-1)?.params.text, "Completed.");
+    assert.equal(h.botCalls.at(-1)?.params.text, "Plan");
   } finally {
     await h.close();
   }
@@ -925,6 +926,192 @@ test("S3_restart_skips_tracked_older_external_placeholder_when_newer_app_turns_f
     const before = h.botCalls.length;
     await h.output.recover();
     assert.equal(h.botCalls.length, before);
+  } finally {
+    await h.close();
+  }
+});
+
+test("review3_final_chunks_do_not_consume_edit_budget_and_retry_errors_are_quiet", async () => {
+  const h = await setup();
+  try {
+    h.addThread("r3");
+    await h.sync.reconcile(true);
+    await h.output.daemon({
+      method: "error",
+      params: {
+        threadId: "r3",
+        turnId: "t",
+        willRetry: true,
+        error: {
+          message: "retry me",
+          codexErrorInfo: null,
+          additionalDetails: null,
+        },
+      },
+    });
+    assert.ok(
+      !h.botCalls.some((c) => String(c.params.text).includes("retry me")),
+    );
+    const t = turn("t", [agent("a", "finished", null)]);
+    await h.output.daemon({
+      method: "turn/completed",
+      params: { threadId: "r3", turn: t },
+    });
+    assert.equal(
+      h.botCalls.filter((c) => c.method === "editMessageText").length,
+      0,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("review3_deleted_final_is_terminal_and_final_edits_use_lane_one", async () => {
+  const h = await setup();
+  try {
+    h.topic();
+    await h.emit("item/started", {
+      threadId: "thread",
+      turnId: "t",
+      item: agent("a", ""),
+    });
+    const lanes: number[] = [];
+    const add = h.queue.add.bind(h.queue);
+    h.queue.add = (job) => {
+      if (job.bucket === "edits") lanes.push(job.lane);
+      return add(job);
+    };
+    h.setBotHandler((method) => {
+      if (method === "editMessageText")
+        throw Error("Bad Request: message to edit not found");
+    });
+    await h.emit("turn/completed", {
+      threadId: "thread",
+      turn: turn("t", [agent("a", "Final")]),
+    });
+    assert.deepEqual(lanes, [1]);
+    assert.ok(
+      h.store.get("SELECT finalized_at FROM rendered_items WHERE item_id='a'")
+        ?.finalized_at,
+    );
+    assert.equal(
+      h.store.get("SELECT finalize_pending FROM turns WHERE turn_id='t'")
+        ?.finalize_pending,
+      0,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("review3_failed_progress_is_skipped_and_completion_always_advances_watermark", async () => {
+  const h = await setup("compact");
+  try {
+    h.topic();
+    h.setBotHandler((method) => {
+      if (method === "sendMessage") throw Error("Bad Request: cannot send");
+    });
+    for (const id of ["c1", "c2"])
+      await h.emit("item/completed", {
+        threadId: "thread",
+        turnId: "t",
+        item: agent(id, "thinking", "commentary"),
+      });
+    assert.equal(
+      h.botCalls.filter((c) => c.method === "sendMessage").length,
+      1,
+    );
+    await assert.rejects(
+      h.emit("turn/completed", {
+        threadId: "thread",
+        turn: turn("t", [agent("a", "answer", null)]),
+      }),
+    );
+    assert.equal(
+      h.store.get("SELECT last_activity_at FROM topics")?.last_activity_at,
+      100000,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("review3_terminal_error_is_not_repeated_and_model_reroute_is_visible", async () => {
+  const h = await setup();
+  try {
+    h.topic();
+    const error = {
+      message: "failed uniquely",
+      codexErrorInfo: null,
+      additionalDetails: null,
+    };
+    await h.emit("error", {
+      threadId: "thread",
+      turnId: "t",
+      error,
+      willRetry: false,
+    });
+    await h.emit("model/rerouted", {
+      threadId: "thread",
+      turnId: "t",
+      fromModel: "one",
+      toModel: "two",
+      reason: "highRiskCyberActivity",
+    });
+    const failed = { ...turn("t", []), status: "failed", error };
+    await h.emit("turn/completed", { threadId: "thread", turn: failed });
+    assert.equal(
+      h.botCalls.filter((c) =>
+        String(c.params.text).includes("failed uniquely"),
+      ).length,
+      1,
+    );
+    assert.ok(
+      h.botCalls.some(
+        (c) => c.params.text === "Model changed from one to two.",
+      ),
+    );
+    assert.ok(h.botCalls.some((c) => c.params.text === "Turn failed."));
+  } finally {
+    await h.close();
+  }
+});
+
+test("review3_failed_media_does_not_fail_text_or_prevent_progress_collapse", async () => {
+  const h = await setup("compact");
+  try {
+    const topic = h.topic();
+    const files = new Files(h.store, h.sender, h.config);
+    h.output.deliverMedia = (topic, item, message) =>
+      files.deliverMedia(topic, item, message);
+    await h.emit("item/completed", {
+      threadId: "thread",
+      turnId: "t",
+      item: agent("c", "Last headline\nsecond line", "commentary"),
+    });
+    h.store.run(
+      "INSERT INTO output_media(item_id,path,kind,state) VALUES('a',?,'image','pending')",
+      `${h.dir}/missing.png`,
+    );
+    await h.emit("turn/completed", {
+      threadId: "thread",
+      turn: turn("t", [agent("a", "Answer survived", null)]),
+    });
+    assert.equal(
+      h.store.get("SELECT state FROM output_media WHERE item_id='a'")?.state,
+      "failed",
+    );
+    assert.ok(
+      h.store.get("SELECT finalized_at FROM rendered_items WHERE item_id='a'")
+        ?.finalized_at,
+    );
+    assert.equal(h.sync.topic(topic.id).last_activity_at, 100000);
+    assert.ok(
+      !h.botCalls.some((c) =>
+        String(c.params.text).includes("could not be delivered"),
+      ),
+    );
+    assert.equal(h.botCalls.at(-1)?.params.text, "Last headline");
   } finally {
     await h.close();
   }

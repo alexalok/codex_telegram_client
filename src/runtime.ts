@@ -453,11 +453,10 @@ export class ClientRuntime {
   private async recover(): Promise<void> {
     this.recovery = true;
     try {
-      await this.inputs.recoverUncertain();
-      await this.outputs.recover();
       await this.inputs.recoverCreations();
+      await this.inputs.recoverUncertain();
       await this.sender.recoverSmall();
-      await this.sync.reconcile(true);
+      await this.outputs.recover();
     } finally {
       this.recovery = false;
       const notifications = this.buffered.splice(0);
@@ -466,6 +465,7 @@ export class ClientRuntime {
       for (const request of this.bufferedRequests.splice(0))
         await this.requests.handle(request);
     }
+    await this.sync.reconcile(true);
   }
   async start(): Promise<void> {
     this.recovery = true;
@@ -495,9 +495,11 @@ export class ClientRuntime {
         );
       }
     }
-    await this.inputs.recoverCreations();
     if (this.codex.connected) await this.recover();
-    else this.handleDisconnect();
+    else {
+      await this.inputs.recoverCreations();
+      this.handleDisconnect();
+    }
     for (const [topic, count] of this.poller.skipped) {
       await this.sender.send(
         "notice",

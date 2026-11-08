@@ -31,11 +31,14 @@ CREATE TABLE topics (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL);
 CREATE INDEX former_thread ON topics(former_thread_id);
-CREATE TABLE sync_state (key TEXT PRIMARY KEY,
+CREATE TABLE sync_state (
+  key TEXT PRIMARY KEY,
   value TEXT NOT NULL);
-CREATE TABLE user_prefs (user_id INTEGER PRIMARY KEY,
+CREATE TABLE user_prefs (
+  user_id INTEGER PRIMARY KEY,
   pending_cwd TEXT);
-CREATE TABLE updates (update_id INTEGER PRIMARY KEY,
+CREATE TABLE updates (
+  update_id INTEGER PRIMARY KEY,
   json TEXT NOT NULL,
   received_at INTEGER NOT NULL,
   state TEXT NOT NULL);
@@ -51,7 +54,8 @@ CREATE TABLE inputs (
   turn_id TEXT,
   created_at INTEGER NOT NULL,
   sent_at INTEGER);
-CREATE TABLE input_updates (update_id INTEGER PRIMARY KEY,
+CREATE TABLE input_updates (
+  update_id INTEGER PRIMARY KEY,
   input_id INTEGER NOT NULL,
   message_id INTEGER NOT NULL);
 CREATE TABLE sends (
@@ -66,10 +70,9 @@ CREATE TABLE sends (
   result TEXT,
   created_at INTEGER NOT NULL,
   finished_at INTEGER,
-  UNIQUE(owner_kind,
-  owner_id,
-  seq));
-CREATE TABLE turns (turn_id TEXT PRIMARY KEY,
+  UNIQUE(owner_kind, owner_id, seq));
+CREATE TABLE turns (
+  turn_id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL,
   started_by TEXT NOT NULL,
   mode TEXT,
@@ -78,7 +81,8 @@ CREATE TABLE turns (turn_id TEXT PRIMARY KEY,
   completed_at INTEGER,
   status TEXT,
   finalize_pending INTEGER DEFAULT 0);
-CREATE TABLE rendered_items (item_id TEXT PRIMARY KEY,
+CREATE TABLE rendered_items (
+  item_id TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL,
   turn_id TEXT NOT NULL,
   send_ids TEXT DEFAULT '[]',
@@ -94,9 +98,9 @@ CREATE TABLE output_media (
   send_id INTEGER,
   message_id INTEGER,
   state TEXT NOT NULL,
-  UNIQUE(item_id,
-  path));
-CREATE TABLE files (file_id INTEGER PRIMARY KEY,
+  UNIQUE(item_id, path));
+CREATE TABLE files (
+  file_id INTEGER PRIMARY KEY,
   thread_id TEXT NOT NULL,
   path TEXT NOT NULL,
   content_key TEXT NOT NULL,
@@ -105,11 +109,8 @@ CREATE TABLE files (file_id INTEGER PRIMARY KEY,
   snapshot_path TEXT,
   first_message_id INTEGER,
   created_at INTEGER NOT NULL,
-  UNIQUE(thread_id,
-  path,
-  content_key),
-  UNIQUE(thread_id,
-  slug));
+  UNIQUE(thread_id, path, content_key),
+  UNIQUE(thread_id, slug));
 CREATE TABLE inbox_files (
   id INTEGER PRIMARY KEY,
   topic_id INTEGER NOT NULL,
@@ -117,7 +118,8 @@ CREATE TABLE inbox_files (
   path TEXT NOT NULL,
   size INTEGER NOT NULL,
   created_at INTEGER NOT NULL);
-CREATE TABLE server_requests (local_id INTEGER PRIMARY KEY,
+CREATE TABLE server_requests (
+  local_id INTEGER PRIMARY KEY,
   thread_id TEXT,
   turn_id TEXT,
   rpc_id TEXT NOT NULL,
@@ -127,14 +129,15 @@ CREATE TABLE server_requests (local_id INTEGER PRIMARY KEY,
   state TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   resolved_at INTEGER);
-CREATE TABLE secret_prompts (message_id INTEGER PRIMARY KEY,
+CREATE TABLE secret_prompts (
+  message_id INTEGER PRIMARY KEY,
   request_local_id INTEGER NOT NULL,
   created_at INTEGER NOT NULL);
-CREATE TABLE server_request_answers (request_local_id INTEGER NOT NULL,
+CREATE TABLE server_request_answers (
+  request_local_id INTEGER NOT NULL,
   question_id TEXT NOT NULL,
   answer TEXT NOT NULL,
-  PRIMARY KEY(request_local_id,
-  question_id));
+  PRIMARY KEY(request_local_id, question_id));
 `,
   "ALTER TABLE topics ADD COLUMN user_name_reapplied INTEGER NOT NULL DEFAULT 0;",
   "CREATE INDEX input_updates_input ON input_updates(input_id); CREATE INDEX inputs_state ON inputs(state); CREATE INDEX sends_state ON sends(state);",

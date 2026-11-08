@@ -8,8 +8,10 @@ export class Voice {
     isVoice: boolean,
   ): Promise<string> {
     if (!this.config.enabled) throw Error("Voice transcription is disabled");
-    if (bytes.length > 20000000 || bytes.length > 25000000)
-      throw Error("Audio exceeds Telegram's 20 MB download limit");
+    if (bytes.length > 25000000)
+      throw Error(
+        "Audio exceeds the transcription endpoint limit (25,000,000 bytes)",
+      );
     const data = new FormData();
     data.append(
       "file",

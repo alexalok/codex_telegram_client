@@ -9,6 +9,7 @@ import type { Config } from "../config/index.js";
 import { type Chunk, escapeHtml, renderMarkdown } from "../render/index.js";
 import { KeyedWorkers, type SendRow, type Store } from "../store/index.js";
 import type { Sync, Topic } from "../sync/index.js";
+import { BotError } from "../telegram/api.js";
 import type { Sender } from "../telegram/sender.js";
 
 type AgentMessage = Extract<ThreadItem, { type: "agentMessage" }>;
@@ -290,6 +291,7 @@ export class Outputs {
         return;
       }
       case "error":
+        if (event.params.willRetry) return;
         await this.notice(
           topic,
           `error:${event.params.turnId}:${hash(event.params.error.message)}`,
@@ -582,24 +584,41 @@ export class Outputs {
       this.row(state.turn.id).completed_at !== null
     )
       return;
+    if (
+      this.store.get(
+        "SELECT 1 FROM sends WHERE owner_kind='progress' AND owner_id=? AND state='failed'",
+        state.turn.id,
+      )
+    )
+      return;
     let row = this.row(state.turn.id);
     const key = `progress:${state.turn.id}`;
     if (row.progress_message_id === null) {
-      const sent = await this.sender.send<{ message_id: number }>(
-        "progress",
-        state.turn.id,
-        0,
-        topic.id,
-        {
-          method: "sendMessage",
-          params: {
-            message_thread_id: topic.message_thread_id,
-            text: this.progressHtml(state),
-            parse_mode: "HTML",
+      let sent: { message_id: number };
+      try {
+        sent = await this.sender.send<{ message_id: number }>(
+          "progress",
+          state.turn.id,
+          0,
+          topic.id,
+          {
+            method: "sendMessage",
+            params: {
+              message_thread_id: topic.message_thread_id,
+              text: this.progressHtml(state),
+              parse_mode: "HTML",
+            },
+            lane: 2,
           },
-          lane: 2,
-        },
-      );
+        );
+      } catch (error) {
+        console.error(
+          "Progress delivery failed; skipping progress",
+          state.turn.id,
+          this.redact(String(error)),
+        );
+        return;
+      }
       this.store.run(
         "UPDATE turns SET progress_message_id=? WHERE turn_id=?",
         sent.message_id,
@@ -652,13 +671,42 @@ export class Outputs {
       const revision = this.revision(item.id);
       const ids: number[] = [];
       for (const [seq, chunk] of chunks.entries()) {
+        const existing =
+          numbers(this.renderRow(state, item).message_ids)[seq] !== undefined ||
+          !!this.store.get(
+            "SELECT 1 FROM sends WHERE owner_kind='final_item' AND owner_id=? AND seq=? AND state='done'",
+            item.id,
+            seq,
+          );
         const id = await this.message(topic, state, item, seq, chunk);
         ids.push(id);
-        // Also covers a crash after sends.done, before the owner's IDs were saved.
-        await this.sender.edit(topic.id, id, revision, {
-          text: chunk.html,
-          parse_mode: "HTML",
-        });
+        if (existing) {
+          try {
+            await this.sender.edit(
+              topic.id,
+              id,
+              revision,
+              {
+                text: chunk.html,
+                parse_mode: "HTML",
+              },
+              1,
+            );
+          } catch (error) {
+            if (
+              !(error instanceof BotError) ||
+              error.code !== 400 ||
+              !/message to edit not found/i.test(error.message)
+            )
+              throw error;
+            // A user-deleted answer stays deleted; finish bookkeeping instead of retrying forever.
+            console.warn(
+              "Final message was deleted; marking finalized",
+              item.id,
+              id,
+            );
+          }
+        }
       }
       row = this.renderRow(state, item);
       for (const extra of numbers(row.message_ids).slice(chunks.length))
@@ -700,83 +748,99 @@ export class Outputs {
   }
   private async complete(topic: Topic, state: Memory): Promise<void> {
     this.recordCompletion(state);
-    if (state.turn.status === "completed") {
-      const agents = [...state.items.values()].filter(
-        (item): item is AgentMessage => item.type === "agentMessage",
-      );
-      if (this.row(state.turn.id).mode === "phase")
-        for (const item of agents)
-          if (item.phase === "final_answer")
-            await this.finalize(topic, state, item);
-      const finalized = this.store.get(
-        "SELECT item_id FROM rendered_items WHERE turn_id=? AND finalized_at IS NOT NULL LIMIT 1",
-        state.turn.id,
-      );
-      if (!finalized) {
-        // Null/partial mixing remains unverified: use the specified last-item fallback.
-        const last = agents.findLast((item) => item.phase !== "commentary");
-        if (last) await this.finalize(topic, state, last);
-        else
-          this.store.run(
-            "UPDATE turns SET finalize_pending=0 WHERE turn_id=?",
-            state.turn.id,
-          );
-      }
-    } else {
-      for (const rendered of this.store.all<Rendered>(
-        "SELECT * FROM rendered_items WHERE turn_id=? AND finalized_at IS NULL",
-        state.turn.id,
-      ))
-        for (const id of numbers(rendered.message_ids))
-          await this.sender.action("deleteMessage", { message_id: id }, 3);
-      await this.notice(
-        topic,
-        `turn-status:${state.turn.id}`,
-        `Turn ${state.turn.status}${state.turn.error?.message ? `: ${this.redact(state.turn.error.message)}` : "."}`,
-      );
-    }
-    for (const rendered of this.store.all<Rendered>(
-      "SELECT r.* FROM rendered_items r WHERE r.turn_id=? AND EXISTS (SELECT 1 FROM output_media m WHERE m.item_id=r.item_id AND m.state NOT IN ('done','failed'))",
-      state.turn.id,
-    )) {
-      const first = numbers(rendered.message_ids)[0];
-      if (first !== undefined)
-        await this.deliverMedia(topic, rendered.item_id, first);
-    }
-    const row = this.row(state.turn.id);
-    const progressSend = this.store.get<SendRow>(
-      "SELECT * FROM sends WHERE owner_kind='progress' AND owner_id=? AND seq=0",
-      state.turn.id,
-    );
-    const progressId =
-      row.progress_message_id ??
-      (progressSend?.state === "done"
-        ? (JSON.parse(progressSend.result ?? "{}") as { message_id?: number })
-            .message_id
-        : undefined);
-    if (progressId !== undefined && progressId !== null) {
-      if (this.config.telegram.progress_keep === "delete")
-        await this.sender.action(
-          "deleteMessage",
-          { message_id: progressId },
-          3,
+    try {
+      if (state.turn.status === "completed") {
+        const agents = [...state.items.values()].filter(
+          (item): item is AgentMessage => item.type === "agentMessage",
         );
-      else
-        await this.sender.edit(topic.id, progressId, ++state.progressRevision, {
-          text:
-            state.turn.status === "completed"
-              ? "Completed."
-              : `Turn ${state.turn.status}.`,
-        });
+        if (this.row(state.turn.id).mode === "phase")
+          for (const item of agents)
+            if (item.phase === "final_answer")
+              await this.finalize(topic, state, item);
+        const finalized = this.store.get(
+          "SELECT item_id FROM rendered_items WHERE turn_id=? AND finalized_at IS NOT NULL LIMIT 1",
+          state.turn.id,
+        );
+        if (!finalized) {
+          // Null/partial mixing remains unverified: use the specified last-item fallback.
+          const last = agents.findLast((item) => item.phase !== "commentary");
+          if (last) await this.finalize(topic, state, last);
+          else
+            this.store.run(
+              "UPDATE turns SET finalize_pending=0 WHERE turn_id=?",
+              state.turn.id,
+            );
+        }
+      } else {
+        for (const rendered of this.store.all<Rendered>(
+          "SELECT * FROM rendered_items WHERE turn_id=? AND finalized_at IS NULL",
+          state.turn.id,
+        ))
+          for (const id of numbers(rendered.message_ids))
+            await this.sender.action("deleteMessage", { message_id: id }, 3);
+        await this.notice(
+          topic,
+          `turn-status:${state.turn.id}`,
+          `Turn ${state.turn.status}${state.turn.error?.message && !this.store.get("SELECT 1 FROM sends WHERE owner_kind='notice' AND owner_id=? AND state='done'", `error:${state.turn.id}:${hash(state.turn.error.message)}`) ? `: ${this.redact(state.turn.error.message)}` : "."}`,
+        );
+      }
+      for (const rendered of this.store.all<Rendered>(
+        "SELECT r.* FROM rendered_items r WHERE r.turn_id=? AND EXISTS (SELECT 1 FROM output_media m WHERE m.item_id=r.item_id AND m.state NOT IN ('done','failed'))",
+        state.turn.id,
+      )) {
+        const first = numbers(rendered.message_ids)[0];
+        if (first !== undefined)
+          await this.deliverMedia(topic, rendered.item_id, first);
+      }
+    } finally {
+      const row = this.row(state.turn.id);
+      try {
+        const progressSend = this.store.get<SendRow>(
+          "SELECT * FROM sends WHERE owner_kind='progress' AND owner_id=? AND seq=0",
+          state.turn.id,
+        );
+        const progressId =
+          row.progress_message_id ??
+          (progressSend?.state === "done"
+            ? (
+                JSON.parse(progressSend.result ?? "{}") as {
+                  message_id?: number;
+                }
+              ).message_id
+            : undefined);
+        if (progressId !== undefined && progressId !== null) {
+          if (this.config.telegram.progress_keep === "delete")
+            await this.sender.action(
+              "deleteMessage",
+              { message_id: progressId },
+              3,
+            );
+          else
+            await this.sender.edit(
+              topic.id,
+              progressId,
+              ++state.progressRevision,
+              {
+                text: escapeHtml(
+                  this.redact(
+                    state.headline.trim().split("\n")[0] || "Working…",
+                  ).slice(0, 500),
+                ),
+                parse_mode: "HTML",
+              },
+            );
+        }
+      } finally {
+        this.store.run(
+          "UPDATE topics SET last_activity_at=MAX(COALESCE(last_activity_at,0),?) WHERE id=?",
+          row.completed_at ?? Date.now(),
+          topic.id,
+        );
+        this.memory.delete(state.turn.id);
+        this.lastEdit.delete(`progress:${state.turn.id}`);
+        for (const item of state.items.values()) this.lastEdit.delete(item.id);
+      }
     }
-    this.store.run(
-      "UPDATE topics SET last_activity_at=MAX(COALESCE(last_activity_at,0),?) WHERE id=?",
-      row.completed_at ?? Date.now(),
-      topic.id,
-    );
-    this.memory.delete(state.turn.id);
-    this.lastEdit.delete(`progress:${state.turn.id}`);
-    for (const item of state.items.values()) this.lastEdit.delete(item.id);
   }
   private async readTurns(threadId: string): Promise<Turn[]> {
     const turns: Turn[] = [];

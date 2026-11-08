@@ -205,3 +205,38 @@ test("review2_poller_retries_network_error_and_finishes_failed_update_once", asy
   assert.equal(store.get("SELECT state FROM updates")?.state, "processed");
   store.close();
 });
+
+test("review3_429_preserves_fifo_within_its_lane", async () => {
+  let now = 0;
+  const queue = new SendQueue(
+    { sends: 18, edits: 60, presence: 60 },
+    {
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    },
+  );
+  const events: string[] = [];
+  let retry = true;
+  const first = queue.add({
+    lane: 1,
+    bucket: "sends",
+    run: async () => {
+      events.push("first");
+      if (retry) {
+        retry = false;
+        throw new BotError(429, "retry", 1);
+      }
+    },
+  });
+  const second = queue.add({
+    lane: 1,
+    bucket: "sends",
+    run: async () => {
+      events.push("second");
+    },
+  });
+  await Promise.all([first, second]);
+  assert.deepEqual(events, ["first", "first", "second"]);
+});

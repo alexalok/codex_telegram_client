@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { sourceKinds } from "../src/codex/protocol.js";
 import { Sync } from "../src/sync/index.js";
 import { harness } from "./helpers/harness.js";
 
@@ -18,6 +19,17 @@ test("S5_startup_complete_scan_discovers_cli_and_old_archive_across_providers", 
         ?.tg_closed,
       1,
     );
+    const lists = h.calls.filter((c) => c.method === "thread/list");
+    assert.deepEqual(
+      new Set(lists.map((c) => c.params.archived)),
+      new Set([false, true]),
+    );
+    for (const { params } of lists) {
+      assert.deepEqual(params.sourceKinds, sourceKinds);
+      assert.equal(params.sortKey, "recency_at");
+      assert.equal(params.sortDirection, "desc");
+      assert.equal(params.limit, 100);
+    }
     assert.ok(
       h.calls
         .filter((c) => c.method === "thread/list")

@@ -12,6 +12,7 @@ import {
   resolve,
 } from "node:path";
 import type { Config } from "../config/index.js";
+import { escapeHtml } from "../render/index.js";
 import { KeyedWorkers, type Store } from "../store/index.js";
 import type { Topic } from "../sync/index.js";
 import type { Sender } from "../telegram/sender.js";
@@ -38,6 +39,82 @@ async function hash(path: string): Promise<string> {
   const digest = createHash("sha256");
   for await (const part of createReadStream(path)) digest.update(part);
   return `sha256:${digest.digest("hex")}`;
+}
+type Reference = { start: number; end: number; path: string; label: string };
+const localPath = (text: string) => /^(?:\/(?!\/)|~\/|\$HOME\/)/.test(text);
+function references(text: string): Reference[] {
+  const protectedSpans: [number, number][] = [];
+  const found: Reference[] = [];
+  const overlaps = (start: number, end: number) =>
+    protectedSpans.some(([a, b]) => start < b && end > a);
+  const protect = (start: number, end: number) =>
+    protectedSpans.push([start, end]);
+  // Fences may be unfinished while streaming; protect through end of text.
+  const fences = /^ {0,3}(`{3,}|~{3,})[^\n]*\n/gm;
+  for (let match = fences.exec(text); match; match = fences.exec(text)) {
+    if (overlaps(match.index, fences.lastIndex)) continue;
+    const marker = match[1] ?? "```";
+    const close = new RegExp(
+      `^ {0,3}${marker[0]}{${marker.length},}[ \t]*(?:\\n|$)`,
+      "gm",
+    );
+    close.lastIndex = fences.lastIndex;
+    const ending = close.exec(text);
+    const end = ending ? close.lastIndex : text.length;
+    protect(match.index, end);
+    fences.lastIndex = end;
+  }
+  for (const match of text.matchAll(/(`+)([\s\S]*?)\1/g)) {
+    const start = match.index,
+      end = start + match[0].length;
+    if (overlaps(start, end)) continue;
+    protect(start, end);
+    const path = match[2] ?? "";
+    if (localPath(path) && !path.includes("\n"))
+      found.push({ start, end, path, label: "" });
+  }
+  // Protect whole links and URLs even when their destination is not local.
+  for (const match of text.matchAll(/!?\[([^\]]*)\]\(<?([^)>]+)>?\)/g)) {
+    const start = match.index,
+      end = start + match[0].length;
+    if (overlaps(start, end)) continue;
+    protect(start, end);
+    const path = match[2] ?? "";
+    if (localPath(path))
+      found.push({ start, end, path, label: match[1] ?? "" });
+  }
+  for (const match of text.matchAll(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>]+/gi))
+    protect(match.index, match.index + match[0].length);
+  for (const match of text.matchAll(
+    /(?:\/(?!\/)|~\/|\$HOME\/)[^\s`<>"'\[\]{}]+/g,
+  )) {
+    const start = match.index;
+    if (start > 0 && !/[\s([{"']/.test(text[start - 1] ?? "")) continue;
+    let path = match[0].replace(/[.,;:!?]+$/, "");
+    while (
+      path.endsWith(")") &&
+      (path.match(/\)/g)?.length ?? 0) > (path.match(/\(/g)?.length ?? 0)
+    )
+      path = path.slice(0, -1).replace(/[.,;:!?]+$/, "");
+    const end = start + path.length;
+    if (path.length > 1 && !overlaps(start, end))
+      found.push({ start, end, path, label: "" });
+  }
+  return found.sort((a, b) => b.start - a.start);
+}
+function code(text: string): string {
+  const runs = text.match(/`+/g) ?? [];
+  const fence = "`".repeat(Math.max(0, ...runs.map((run) => run.length)) + 1);
+  return `${fence}${text.includes("`") ? ` ${text} ` : text}${fence}`;
+}
+function humanSize(size: number): string {
+  if (size < 1024) return `${size} B`;
+  const power = Math.min(3, Math.floor(Math.log(size) / Math.log(1024)));
+  return `${(size / 1024 ** power).toFixed(1)} ${["B", "KB", "MB", "GB"][power]}`;
+}
+function capturedTime(timestamp: number): string {
+  const date = new Date(timestamp);
+  return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
 }
 export class Files {
   private locks = new KeyedWorkers();
@@ -99,7 +176,7 @@ export class Files {
             .split(/[\\/]/)
             .some((segment) => segment.startsWith("."))
         )
-          return null;
+          continue;
         return path;
       }
     }
@@ -204,12 +281,14 @@ export class Files {
         .replace(/^_|_$/g, "");
     let name = clean(parts.name);
     if (name.replace(/_/g, "").length < 2) name = "file";
-    const ext = clean(parts.ext.slice(1)).slice(0, 8);
+    const ext = clean(parts.ext.slice(1)).slice(0, 8).replace(/_+$/g, "");
     for (let n = 0; ; n++) {
       const suffix = `${n ? `_${n}` : ""}${ext ? `_${ext}` : ""}`;
       const budget = 32 - 5 - suffix.length;
       const candidate =
-        budget < 2 ? `file_${fileId}` : `${name.slice(0, budget)}${suffix}`;
+        budget < 2
+          ? `file_${fileId}`
+          : `${name.slice(0, budget).replace(/_+$/g, "")}${suffix}`;
       if (
         !this.store.get(
           "SELECT 1 FROM files WHERE thread_id=? AND slug=?",
@@ -221,56 +300,30 @@ export class Files {
     }
   }
   async transform(topic: Topic, itemId: string, text: string): Promise<string> {
-    const matches: [number, number, string, string][] = [];
-    const links = /!?\[([^\]]*)\]\(<?([^)>]+)>?\)/g;
-    for (const match of text.matchAll(links)) {
-      const path = match[2] ?? "";
-      if (
-        path.startsWith("/") ||
-        path.startsWith("~/") ||
-        path.startsWith("$HOME/")
-      )
-        matches.push([
-          match.index,
-          match.index + match[0].length,
-          path,
-          match[1] ?? "",
-        ]);
-    }
-    const bare = /`?((?:\/|~\/|\$HOME\/)[^\s`<>"'\])]+)`?/g;
-    for (const match of text.matchAll(bare))
-      if (
-        !matches.some(
-          ([start, end]) => match.index >= start && match.index < end,
-        )
-      )
-        matches.push([
-          match.index,
-          match.index + match[0].length,
-          match[1] ?? "",
-          "",
-        ]);
     let result = text;
-    for (const [start, end, raw, label] of matches.sort(
-      (a, b) => b[0] - a[0],
-    )) {
-      let replacement: string;
-      const line = /:\d+(?::\d+)?$/.test(raw);
-      if (line) replacement = `\`${basename(raw)}\``;
-      else {
-        const path = await this.classify(topic, raw);
-        if (!path) replacement = `\`${raw}\``;
-        else if (/\.(png|jpe?g|webp|gif|bmp)$/i.test(path)) {
-          this.store.run(
-            "INSERT OR IGNORE INTO output_media(item_id,path,kind,state) VALUES(?,?,'image','pending')",
-            itemId,
-            path,
-          );
-          replacement = label || basename(path);
-        } else {
-          const file = await this.register(topic, path);
-          replacement = `\`${basename(path)}\` /get_${file.slug}`;
+    for (const { start, end, path: raw, label } of references(text)) {
+      let replacement = code(raw);
+      try {
+        if (/:\d+(?::\d+)?$/.test(raw)) replacement = code(basename(raw));
+        else {
+          const path = await this.classify(topic, raw);
+          if (path && /\.(png|jpe?g|webp|gif|bmp)$/i.test(path)) {
+            this.store.run(
+              "INSERT OR IGNORE INTO output_media(item_id,path,kind,state) VALUES(?,?,'image','pending')",
+              itemId,
+              path,
+            );
+            replacement = label || basename(path);
+          } else if (path) {
+            const file = await this.register(topic, path);
+            replacement = `${code(basename(path))} /get_${file.slug}`;
+          }
         }
+      } catch {
+        // A disappearing/unreadable file must not discard the final answer.
+        console.error(
+          "File registration failed; retaining the reference as code",
+        );
       }
       result = result.slice(0, start) + replacement + result.slice(end);
     }
@@ -302,7 +355,8 @@ export class Files {
               method: "sendDocument",
               params: {
                 ...params,
-                caption: `${file.path} · ${file.size} bytes · captured ${new Date(file.created_at).toISOString()}`,
+                caption: `<code>${escapeHtml(file.path)}</code> · ${humanSize(file.size)} · captured ${capturedTime(file.created_at)}`,
+                parse_mode: "HTML",
               },
               upload: {
                 field: "document",
@@ -389,7 +443,9 @@ export class Files {
           "UPDATE output_media SET state='failed' WHERE id=?",
           media.id,
         );
-        throw error;
+        console.error(
+          `Media delivery failed for row ${media.id}; continuing remaining images`,
+        );
       }
     }
   }

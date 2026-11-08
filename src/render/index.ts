@@ -6,6 +6,11 @@ export interface Chunk {
 type Tag = { name: string; open: string };
 type Node = string | { tag: Tag; children: Node[] };
 type Atom = { text: string; tags: Tag[] };
+/** Bound Telegram text without splitting a UTF-16 surrogate pair. */
+export function truncateText(text: string, limit: number): string {
+  const clipped = text.slice(0, limit);
+  return /[\uD800-\uDBFF]$/.test(clipped) ? clipped.slice(0, -1) : clipped;
+}
 export function escapeHtml(text: string): string {
   return text
     .replaceAll("&", "&amp;")
