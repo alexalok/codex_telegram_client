@@ -260,3 +260,66 @@ test("review2_oversized_document_and_transcription_fail_once_without_turn", asyn
     }
   }
 });
+
+test("S1_General_topic_link_notice_is_durable_and_failure_does_not_stop_opener", async () => {
+  for (const fail of [false, true]) {
+    const h = await harness();
+    try {
+      h.config.telegram.chat_id = -1001234567890;
+      const sync = new Sync(h.store, h.client, h.sender, h.config);
+      const input = new Inputs(h.store, h.client, h.sender, sync, h.config);
+      h.setBotHandler((method, params) => {
+        if (
+          fail &&
+          method === "sendMessage" &&
+          String(params.text).startsWith("Created topic")
+        )
+          throw Error("notice rejected");
+      });
+      const update = {
+        update_id: 1,
+        message: {
+          message_id: 1,
+          date: 1,
+          chat: { id: h.config.telegram.chat_id },
+          from: { id: 7 },
+          text: "A < B & C",
+        },
+      };
+      h.store.journal([update]);
+      await input.accept(update);
+      const topic = h.store.get<{ id: number; message_thread_id: number }>(
+        "SELECT * FROM topics",
+      );
+      assert.ok(topic);
+      const notice = h.botCalls.find((c) => c.method === "sendMessage");
+      assert.equal(
+        notice?.params.text,
+        `Created topic <a href="https://t.me/c/1234567890/${topic.message_thread_id}">A &lt; B &amp; C</a>`,
+      );
+      assert.equal(notice?.params.parse_mode, "HTML");
+      assert.equal(notice?.params.message_thread_id, undefined);
+      assert.ok(
+        h.botCalls.indexOf(notice as NonNullable<typeof notice>) >
+          h.botCalls.findIndex((c) => c.method === "deleteMessage"),
+      );
+      assert.equal(h.calls.filter((c) => c.method === "turn/start").length, 1);
+      const send = h.store.get(
+        "SELECT * FROM sends WHERE owner_id=?",
+        `topic-created:${topic.id}`,
+      );
+      assert.equal(send?.state, fail ? "failed" : "done");
+      if (!fail) {
+        // Replay after delivery but before the input was marked sent.
+        h.store.run("UPDATE inputs SET state='pending'");
+        await input.accept(update);
+        assert.equal(
+          h.botCalls.filter((c) => c.method === "sendMessage").length,
+          1,
+        );
+      }
+    } finally {
+      await h.close();
+    }
+  }
+});

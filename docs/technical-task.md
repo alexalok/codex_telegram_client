@@ -262,7 +262,10 @@ replied-to message ID in that field).
   message" / "Image" / "File"), `name_source=provisional`; store `message_thread_id`;
   (d) `forwardMessages` of the opener into the topic through a `sends` row, store the
   returned ids as `forwarded_message_ids`; (e) delete the original(s) from General,
-  `opener_deleted=1`; (f) set `pending_thread` and process the persisted input (not a
+  `opener_deleted=1`; post "Created topic <name>" in General with the name linking
+  to `https://t.me/c/<chat_id without -100>/<message_thread_id>`, using a durable
+  topic-keyed `sends` notice and logging any failure without blocking the opener;
+  (f) set `pending_thread` and process the persisted input (not a
   synthetic update) as the topic's first message, rendering replies against the
   forwarded copy. The `sends` rows give (c) and (d) a persisted attempt count: a
   lost response is retried once by re-running the step with the same row, and a

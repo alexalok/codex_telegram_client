@@ -280,6 +280,31 @@ export class Inputs {
             topic.id,
           );
         }
+        try {
+          const chat = String(this.config.telegram.chat_id).replace(
+            /^-100/,
+            "",
+          );
+          await this.sender.send(
+            "notice",
+            `topic-created:${topic.id}`,
+            0,
+            null,
+            {
+              method: "sendMessage",
+              params: {
+                text: `Created topic <a href="https://t.me/c/${chat}/${topic.message_thread_id}">${escapeHtml(topic.tg_name)}</a>`,
+                parse_mode: "HTML",
+              },
+              lane: 2,
+            },
+          );
+        } catch {
+          console.error(
+            "General topic-link notice failed; continuing opener",
+            topic.id,
+          );
+        }
         if (!topic.thread_id)
           this.store.run(
             "UPDATE topics SET create_state='pending_thread' WHERE id=?",
