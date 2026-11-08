@@ -717,7 +717,11 @@ the poller checks each incoming update, before journaling it, against the
 `secret_prompts` table — one row per secret question message ever posted, never
 pruned, since the Telegram message stays replyable indefinitely — and journals a
 redacted copy
-(text replaced by a marker, `state = processed`). For an open request the answer is
+(text replaced by a marker, `state = processed`). As secondary recognition for the send-result
+crash window, also redact replies when `reply_to_message.from.id` is the bot's
+own ID and the replied-to text contains the fixed marker “🔒 Secret question —
+reply to this message to answer”. Unknown marked prompts are expired; text from
+other senders never triggers this rule. For an open request the answer is
 held in memory; for a stale or resolved one the reply is deleted and answered
 with "this question has expired" without persisting its contents. The Telegram
 reply is deleted after it is read and never echoed. A restart before all answers
@@ -1062,7 +1066,9 @@ with a budget model calibrated by §15.4; fault injection where stated.
     reply is deleted, the answer is not in any table. Restart the client, then
     reply to the now-stale secret question → journal row redacted, reply deleted,
     "expired" answer, nothing persisted; the same after the request row has been
-    pruned.
+    pruned. Also crash after sending a marked secret prompt but before persisting
+    its message ID: a reply is redacted and deleted as expired using the bot ID
+    and marker; a marker on another sender's message does not trigger redaction.
 25. Narrow `include_sources` to `["appServer"]` after a CLI thread was mapped → its
     archive state is still reconciled and `thread/read` is not called for it every
     tick.

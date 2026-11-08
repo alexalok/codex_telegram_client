@@ -1,9 +1,18 @@
-import { KeyedWorkers, Store } from "../store/index.js";
-import type { BotApi } from "./api.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { SECRET_MARKER } from "../requests/index.js";
+import { KeyedWorkers, type Store } from "../store/index.js";
+import { type BotApi, BotError } from "./api.js";
 import { type Message, service, type Update } from "./types.js";
+export function topicKey(message?: Partial<Message>): number {
+  return !message?.message_thread_id || message.message_thread_id === 1
+    ? 0
+    : message.message_thread_id;
+}
 export class Poller {
   readonly workers = new KeyedWorkers();
   private polling = false;
+  private processing = new Set<number>();
+  private otherChats = new Set<number>();
   onUpdate: (update: Update) => Promise<void> = async () => {};
   onSecret: (update: Update, requestId: number) => Promise<void> =
     async () => {};
@@ -11,17 +20,32 @@ export class Poller {
     number,
     { count: number; from: number; to: number }
   >();
+  readonly previousPollAt: number;
   constructor(
     readonly store: Store,
     readonly api: BotApi,
     readonly allowedUsers: number[],
     readonly botId: number,
     readonly startedAt = Date.now(),
-  ) {}
+  ) {
+    this.previousPollAt = Number(store.getState("last_poll_at") ?? startedAt);
+    for (const [key, value] of JSON.parse(
+      store.getState("downtime_counts") ?? "[]",
+    ) as [number, { count: number; from: number; to: number }][])
+      this.skipped.set(key, value);
+  }
   allowed(update: Update): boolean {
     if (update.edited_message) return false;
     const message = update.message ?? update.callback_query?.message;
     const from = update.callback_query?.from ?? message?.from;
+    if (
+      message &&
+      message.chat.id !== this.api.chatId &&
+      !this.otherChats.has(message.chat.id)
+    ) {
+      this.otherChats.add(message.chat.id);
+      console.warn("Ignoring other Telegram chat", message.chat.id);
+    }
     return (
       !!message &&
       message.chat.id === this.api.chatId &&
@@ -33,6 +57,7 @@ export class Poller {
   async ingest(updates: Update[], drain: boolean): Promise<void> {
     const secrets: { update: Update; requestId: number }[] = [];
     this.store.transaction(() => {
+      const entries = [];
       for (const update of updates) {
         if (
           this.store.get(
@@ -43,27 +68,30 @@ export class Poller {
           continue;
         let state = this.allowed(update) ? "new" : "processed";
         let persisted = update;
-        const message = update.message;
+        const message = update.message ?? update.edited_message;
         const secret = message?.reply_to_message?.message_id
           ? this.store.get<{ request_local_id: number }>(
               "SELECT request_local_id FROM secret_prompts WHERE message_id=?",
               message.reply_to_message.message_id,
             )
           : undefined;
-        if (secret && message) {
-          persisted = {
-            update_id: update.update_id,
-            message: {
-              ...message,
-              text: "[secret redacted]",
-              caption: "[secret redacted]",
-              entities: [],
-              caption_entities: [],
-            },
+        const marked =
+          message?.reply_to_message?.from?.id === this.botId &&
+          message.reply_to_message.text?.includes(SECRET_MARKER);
+        if ((secret || marked) && message) {
+          const redacted = {
+            ...message,
+            text: "[secret redacted]",
+            caption: "[secret redacted]",
+            entities: [],
+            caption_entities: [],
           };
+          persisted = update.edited_message
+            ? { update_id: update.update_id, edited_message: redacted }
+            : { update_id: update.update_id, message: redacted };
           state = "processed";
           if (this.allowed(update))
-            secrets.push({ update, requestId: secret.request_local_id });
+            secrets.push({ update, requestId: secret?.request_local_id ?? -1 });
         } else if (
           state === "new" &&
           drain &&
@@ -72,7 +100,7 @@ export class Poller {
           message.date * 1000 < this.startedAt - 5000
         ) {
           state = "skipped";
-          const key = message.message_thread_id ?? 0;
+          const key = topicKey(message);
           const old = this.skipped.get(key);
           this.skipped.set(key, {
             count: (old?.count ?? 0) + 1,
@@ -80,25 +108,17 @@ export class Poller {
             to: Math.max(old?.to ?? message.date, message.date),
           });
         }
-        this.store.run(
-          "INSERT INTO updates VALUES (?,?,?,?)",
-          update.update_id,
-          JSON.stringify(persisted),
-          Date.now(),
-          state,
-        );
+        entries.push({ update: { ...persisted }, state });
       }
-      this.store.setState(
-        "last_update_id",
-        Math.max(
-          Number(this.store.getState("last_update_id") ?? -1),
-          ...updates.map((x) => x.update_id),
-        ),
-      );
-      this.store.setState("last_poll_at", Date.now());
+      this.store.journal(entries);
+      this.store.setState("downtime_counts", JSON.stringify([...this.skipped]));
     });
     for (const { update, requestId } of secrets)
-      await this.onSecret(update, requestId);
+      try {
+        await this.onSecret(update, requestId);
+      } catch (error) {
+        console.error("Secret reply handling failed", String(error));
+      }
   }
   async drainStartup(): Promise<void> {
     for (;;) {
@@ -111,25 +131,40 @@ export class Poller {
     const rows = this.store.all<{ json: string }>(
       "SELECT json FROM updates WHERE state='new' ORDER BY update_id",
     );
-    const tasks = rows.map((row) => {
-      const update = JSON.parse(row.json) as Update;
-      const message = update.message ?? update.callback_query?.message;
-      return this.workers.run(message?.message_thread_id ?? 0, async () => {
-        if (
-          this.store.get<{ state: string }>(
-            "SELECT state FROM updates WHERE update_id=?",
-            update.update_id,
-          )?.state !== "new"
-        )
-          return;
-        await this.onUpdate(update);
-        this.store.run(
-          "UPDATE updates SET state='processed' WHERE update_id=?",
-          update.update_id,
+    await Promise.all(
+      rows.map((row) => {
+        const update = JSON.parse(row.json) as Update;
+        if (this.processing.has(update.update_id)) return Promise.resolve();
+        this.processing.add(update.update_id);
+        return this.workers.run(
+          topicKey(update.message ?? update.callback_query?.message),
+          async () => {
+            try {
+              if (
+                this.store.get<{ state: string }>(
+                  "SELECT state FROM updates WHERE update_id=?",
+                  update.update_id,
+                )?.state !== "new"
+              )
+                return;
+              await this.onUpdate(update);
+            } catch (error) {
+              console.error(
+                "Telegram update failed",
+                update.update_id,
+                String(error),
+              );
+            } finally {
+              this.store.run(
+                "UPDATE updates SET state='processed' WHERE update_id=? AND state='new'",
+                update.update_id,
+              );
+              this.processing.delete(update.update_id);
+            }
+          },
         );
-      });
-    });
-    await Promise.all(tasks);
+      }),
+    );
   }
   private fetch(timeout: number): Promise<Update[]> {
     return this.api.call("getUpdates", {
@@ -142,19 +177,33 @@ export class Poller {
   async run(signal: AbortSignal): Promise<void> {
     if (this.polling) throw Error("Poller already running");
     this.polling = true;
+    let backoff = 1000;
     try {
       while (!signal.aborted) {
-        const batch = await this.fetch(50);
-        await this.ingest(batch, false);
-        void this.process().catch((error) =>
-          console.error("Update processing failed", error),
-        );
+        try {
+          const batch = await this.fetch(50);
+          await this.ingest(batch, false);
+          backoff = 1000;
+          void this.process().catch((error) =>
+            console.error("Update workers failed", String(error)),
+          );
+        } catch (error) {
+          if (signal.aborted) return;
+          const wait =
+            error instanceof BotError && error.code === 429
+              ? Math.max(1, error.retryAfter) * 1000
+              : backoff;
+          console.error("Telegram polling retry", String(error));
+          try {
+            await delay(wait, undefined, { signal });
+          } catch {
+            return;
+          }
+          backoff = Math.min(60000, backoff * 2);
+        }
       }
     } finally {
       this.polling = false;
     }
   }
-}
-export function topicKey(message: Message): number {
-  return message.message_thread_id ?? 0;
 }
