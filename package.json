@@ -1,0 +1,32 @@
+{
+  "name": "codex_telegram_client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "ctc": "dist/cli.js"
+  },
+  "scripts": {
+    "dev": "tsx src/cli.ts",
+    "build": "tsc -p tsconfig.json",
+    "test": "node --import tsx --test test/*.test.ts",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "protocol:generate": "node scripts/protocol.mjs",
+    "protocol:diff": "node scripts/protocol.mjs --diff"
+  },
+  "dependencies": {
+    "ws": "^8.18.3",
+    "smol-toml": "^1.3.4"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.3.0",
+    "@types/node": "^24.0.0",
+    "@types/ws": "^8.18.1",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  }
+}
