@@ -1,9 +1,29 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.6/schema.json",
   "files": {
-    "includes": ["**", "!!src/codex/generated", "!!dist", "!!package-lock.json"]
+    "includes": [
+      "**",
+      "!!src/codex/generated",
+      "!!dist",
+      "!!package-lock.json",
+      "!!docs",
+      "!!.superpowers"
+    ]
   },
-  "formatter": { "indentStyle": "space" },
-  "linter": { "enabled": true, "rules": { "preset": "none" } },
-  "assist": { "actions": { "source": { "organizeImports": "on" } } }
+  "formatter": {
+    "indentStyle": "space"
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "none"
+    }
+  },
+  "assist": {
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
+  }
 }

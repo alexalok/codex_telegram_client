@@ -51,11 +51,7 @@ export class Sender {
             topicId !== null
           ) {
             await this.onTopicMissing(topicId);
-            this.store.run(
-              "UPDATE sends SET state='failed',finished_at=? WHERE id=?",
-              Date.now(),
-              row.id,
-            );
+            this.store.failSend(row.id);
             throw error;
           }
           // Two attempts total, including interrupted calls recovered on restart.
@@ -64,11 +60,7 @@ export class Sender {
             row.id,
           );
           if (current?.attempts === 2) {
-            this.store.run(
-              "UPDATE sends SET state='failed',finished_at=? WHERE id=?",
-              Date.now(),
-              row.id,
-            );
+            this.store.failSend(row.id);
             throw error;
           }
         }

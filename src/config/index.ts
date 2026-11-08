@@ -1,11 +1,56 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { parse } from "smol-toml";
-export function loadConfig(text: string, env: NodeJS.ProcessEnv = process.env) {
+export function loadConfig(
+  text: string,
+  env: NodeJS.ProcessEnv = process.env,
+  configDirectory = process.cwd(),
+) {
   const doc = parse(text) as Record<string, Record<string, unknown>>;
+  const known: Record<string, string[]> = {
+    telegram: [
+      "token_env",
+      "chat_id",
+      "allowed_user_ids",
+      "progress",
+      "progress_keep",
+      "stream_edit_interval_ms",
+      "group_messages_per_minute",
+      "edits_per_minute",
+      "presence_per_minute",
+      "reactions",
+      "typing",
+      "icons",
+    ],
+    codex: ["socket", "default_cwd", "unsubscribe_idle_hours"],
+    sync: [
+      "reconcile_interval_s",
+      "full_scan_every_ticks",
+      "read_batch",
+      "backfill",
+      "include_sources",
+      "include_cwd_prefixes",
+      "mirror_external_turns",
+      "archive_on_topic_deleted",
+    ],
+    turns: ["busy_policy", "retry_uncertain"],
+    voice: ["enabled", "base_url", "api_key_env", "model", "language"],
+    files: ["snapshot_max_bytes", "allowed_roots"],
+    state: ["dir"],
+  };
+  for (const [section, values] of Object.entries(doc)) {
+    const keys = known[section];
+    if (!keys) throw Error(`Unknown config section ${section}`);
+    for (const key of Object.keys(values))
+      if (!keys.includes(key))
+        throw Error(`Unknown config key ${section}.${key}`);
+  }
   const home = env.HOME ?? homedir();
   const path = (value: string) =>
-    resolve(value.replace(/^~(?=\/|$)/, home).replace(/\$HOME/g, home));
+    resolve(
+      configDirectory,
+      value.replace(/^~(?=\/|$)/, home).replace(/\$HOME/g, home),
+    );
   const section = (name: string) => doc[name] ?? {};
   const str = (s: string, k: string, d: string) => {
     const v = section(s)[k] ?? d;
@@ -40,6 +85,7 @@ export function loadConfig(text: string, env: NodeJS.ProcessEnv = process.env) {
     return v as string[];
   };
   const tokenEnv = str("telegram", "token_env", "");
+  if (!tokenEnv) throw Error("telegram.token_env is required");
   const token = env[tokenEnv];
   if (!token)
     throw Error(`Missing telegram token environment variable ${tokenEnv}`);
@@ -58,13 +104,38 @@ export function loadConfig(text: string, env: NodeJS.ProcessEnv = process.env) {
   if (typeof idle !== "number" || idle < 0 || !Number.isFinite(idle))
     throw Error("codex.unsubscribe_idle_hours must be non-negative");
   const icons = section("telegram").icons as Record<string, string> | undefined;
+  if (icons)
+    for (const [key, value] of Object.entries(icons))
+      if (
+        !["idle", "running", "waiting"].includes(key) ||
+        typeof value !== "string"
+      )
+        throw Error(`Invalid telegram.icons.${key}`);
+  const validSources = [
+    "cli",
+    "vscode",
+    "exec",
+    "appServer",
+    "unknown",
+    "subAgent",
+    "subAgentReview",
+    "subAgentCompact",
+    "subAgentThreadSpawn",
+    "subAgentOther",
+  ];
+  if (
+    strings("sync", "include_sources", []).some(
+      (x) => !validSources.includes(x),
+    )
+  )
+    throw Error("Invalid sync.include_sources");
   const backfill = str("sync", "backfill", "none");
   if (!/^(none|all|\d+[dhm])$/.test(backfill))
     throw Error("sync.backfill must be none, all or a duration");
   const retry = bool("turns", "retry_uncertain", false);
   if (retry)
     throw Error(
-      "on codex 0.164.0 turn/start responds before the user message is recorded, so absence from history is not conclusive; turns.retry_uncertain must be false",
+      "on codex 0.164.0 turn/start and turn/steer respond before the user message is recorded, so absence from history is not conclusive; turns.retry_uncertain must be false",
     );
   return {
     telegram: {

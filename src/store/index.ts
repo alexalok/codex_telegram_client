@@ -1,6 +1,10 @@
-import { mkdirSync } from "node:fs";
+import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import {
+  DatabaseSync,
+  type SQLInputValue,
+  type StatementSync,
+} from "node:sqlite";
 import { migrations } from "./schema.js";
 export type Row = Record<string, string | number | bigint | Uint8Array | null>;
 export interface SendRow {
@@ -17,14 +21,28 @@ export interface SendRow {
 export class Store {
   readonly db: DatabaseSync;
   private depth = 0;
+  private statements = new Map<string, StatementSync>();
+  private prepare(sql: string): StatementSync {
+    let stmt = this.statements.get(sql);
+    if (!stmt) {
+      stmt = this.db.prepare(sql);
+      this.statements.set(sql, stmt);
+    }
+    return stmt;
+  }
   constructor(path: string) {
     if (path !== ":memory:")
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(path);
+    if (path !== ":memory:") chmodSync(path, 0o600);
     this.db.exec(
       "PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL;",
     );
     const version = Number(this.get("PRAGMA user_version")?.user_version ?? 0);
+    if (version > migrations.length) {
+      this.db.close();
+      throw Error(`Database schema ${version} is newer than this client`);
+    }
     migrations.slice(version).forEach((sql, index) =>
       this.transaction(() => {
         this.db.exec(sql);
@@ -33,23 +51,34 @@ export class Store {
     );
   }
   run(sql: string, ...args: SQLInputValue[]) {
-    return this.db.prepare(sql).run(...args);
+    return this.prepare(sql).run(...args);
   }
   get<T = Row>(sql: string, ...args: SQLInputValue[]): T | undefined {
-    return this.db.prepare(sql).get(...args) as T | undefined;
+    return this.prepare(sql).get(...args) as T | undefined;
   }
   all<T = Row>(sql: string, ...args: SQLInputValue[]): T[] {
-    return this.db.prepare(sql).all(...args) as T[];
+    return this.prepare(sql).all(...args) as T[];
   }
-  transaction<T>(fn: () => T): T {
+  transaction<T>(fn: () => T extends PromiseLike<unknown> ? never : T): T {
+    const outer = this.depth === 0;
     const name = `ctc_${this.depth++}`;
-    this.db.exec(`SAVEPOINT ${name}`);
+    this.db.exec(outer ? "BEGIN IMMEDIATE" : `SAVEPOINT ${name}`);
     try {
       const result = fn();
-      this.db.exec(`RELEASE ${name}`);
+      if (result && typeof (result as { then?: unknown }).then === "function") {
+        void Promise.resolve(result).catch(() => {});
+        throw Error("Store transactions must be synchronous");
+      }
+      this.db.exec(outer ? "COMMIT" : `RELEASE ${name}`);
       return result;
     } catch (error) {
-      this.db.exec(`ROLLBACK TO ${name}; RELEASE ${name}`);
+      try {
+        this.db.exec(
+          outer ? "ROLLBACK" : `ROLLBACK TO ${name}; RELEASE ${name}`,
+        );
+      } catch {
+        /* Preserve the original failure. */
+      }
       throw error;
     } finally {
       this.depth--;
@@ -69,24 +98,41 @@ export class Store {
     );
   }
   journal(
-    updates: ({ update_id: number } & Record<string, unknown>)[],
+    updates: (
+      | ({ update_id: number } & Record<string, unknown>)
+      | {
+          update: { update_id: number } & Record<string, unknown>;
+          state: string;
+        }
+    )[],
     now = Date.now(),
     state = "new",
   ): void {
     this.transaction(() => {
-      for (const update of updates)
+      const entries = updates.map((entry) =>
+        "update" in entry && typeof entry.update === "object"
+          ? (entry as {
+              update: { update_id: number } & Record<string, unknown>;
+              state: string;
+            })
+          : {
+              update: entry as { update_id: number } & Record<string, unknown>,
+              state,
+            },
+      );
+      for (const { update, state: entryState } of entries)
         this.run(
           "INSERT OR IGNORE INTO updates VALUES (?,?,?,?)",
           update.update_id,
           JSON.stringify(update),
           now,
-          state,
+          entryState,
         );
       this.setState(
         "last_update_id",
         Math.max(
           Number(this.getState("last_update_id") ?? -1),
-          ...updates.map((u) => u.update_id),
+          ...entries.map((u) => u.update.update_id),
         ),
       );
       this.setState("last_poll_at", now);
@@ -122,11 +168,7 @@ export class Store {
       const row = this.get<SendRow>("SELECT * FROM sends WHERE id=?", id);
       if (!row || row.state === "done" || row.state === "failed") return false;
       if (row.attempts >= 2) {
-        this.run(
-          "UPDATE sends SET state='failed',finished_at=? WHERE id=?",
-          Date.now(),
-          id,
-        );
+        this.failSend(id);
         return false;
       }
       this.run(
@@ -144,38 +186,27 @@ export class Store {
       id,
     );
   }
+  failSend(id: number): void {
+    this.run(
+      "UPDATE sends SET state='failed',finished_at=? WHERE id=?",
+      Date.now(),
+      id,
+    );
+  }
   prune(now = Date.now()): void {
     this.transaction(() => {
-      this.run(
-        "DELETE FROM input_updates WHERE update_id IN (SELECT update_id FROM updates WHERE state IN ('processed','skipped') AND received_at<?)",
+      const ids = this.all<{ update_id: number }>(
+        "SELECT update_id FROM updates u WHERE state IN ('processed','skipped') AND received_at<? AND NOT EXISTS (SELECT 1 FROM input_updates l JOIN inputs i ON i.id=l.input_id WHERE l.update_id=u.update_id AND i.state IN ('assembling','pending','in_flight','uncertain'))",
         now - 7 * 86400000,
       );
-      this.run(
-        "DELETE FROM updates WHERE state IN ('processed','skipped') AND received_at<?",
-        now - 7 * 86400000,
-      );
+      for (const { update_id } of ids) {
+        this.run("DELETE FROM input_updates WHERE update_id=?", update_id);
+        this.run("DELETE FROM updates WHERE update_id=?", update_id);
+      }
     });
   }
   close(): void {
     this.db.close();
   }
 }
-export class KeyedWorkers {
-  private tails = new Map<string, Promise<unknown>>();
-  run<T>(key: string | number, work: () => Promise<T>): Promise<T> {
-    const k = String(key);
-    const result = (this.tails.get(k) ?? Promise.resolve())
-      .catch(() => {})
-      .then(work);
-    this.tails.set(k, result);
-    void result
-      .finally(() => {
-        if (this.tails.get(k) === result) this.tails.delete(k);
-      })
-      .catch(() => {});
-    return result;
-  }
-  async drain(): Promise<void> {
-    await Promise.allSettled([...this.tails.values()]);
-  }
-}
+export { KeyedWorkers } from "../util/workers.js";

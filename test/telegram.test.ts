@@ -114,3 +114,22 @@ test("secret replies are redacted before journal and offset commit even after re
   assert.equal(store.getState("last_update_id"), "1");
   store.close();
 });
+test("review: 429 retry leaves one durable send attempt", async () => {
+  const { harness } = await import("./helpers/harness.js");
+  const h = await harness();
+  try {
+    let calls = 0;
+    const original = h.api.call.bind(h.api);
+    h.api.call = async (...args: Parameters<typeof original>) => {
+      if (calls++ === 0) throw new BotError(429, "rate limited", 1);
+      return original(...args);
+    };
+    await h.sender.send("notice", "rate", 0, null, {
+      method: "sendMessage",
+      params: { text: "ok" },
+    });
+    assert.equal(h.store.get("SELECT attempts FROM sends")?.attempts, 1);
+  } finally {
+    await h.close();
+  }
+});

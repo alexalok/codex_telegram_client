@@ -62,3 +62,57 @@ test("configuration validates required settings, defaults and environment secret
     /TOKEN/,
   );
 });
+test("review: async transaction callbacks rollback rather than committing early", () => {
+  const db = new Store(":memory:");
+  try {
+    assert.throws(
+      () =>
+        db.transaction((() => {
+          db.setState("bad", 1);
+          return Promise.resolve(3);
+        }) as () => number),
+      /synchronous/,
+    );
+    assert.equal(db.getState("bad"), undefined);
+  } finally {
+    db.close();
+  }
+});
+test("review: reopen applies migrations once and prune retains unfinished linked work", () => {
+  const dir = mkdtempSync(join(tmpdir(), "ctc-reopen-"));
+  let db = new Store(join(dir, "state.db"));
+  try {
+    db.journal([{ update_id: 1 }], 0, "processed");
+    db.run(
+      "INSERT INTO inputs(topic_id,user_id,client_user_message_id,state,created_at) VALUES(1,7,'x','assembling',0)",
+    );
+    db.run("INSERT INTO input_updates VALUES(1,1,9)");
+    db.close();
+    db = new Store(join(dir, "state.db"));
+    db.prune(10 * 86400000);
+    assert.equal(db.all("SELECT * FROM updates").length, 1);
+    assert.equal(db.all("SELECT * FROM input_updates").length, 1);
+    db.run("UPDATE inputs SET state='sent'");
+    db.prune(10 * 86400000);
+    assert.equal(db.all("SELECT * FROM updates").length, 0);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true });
+  }
+});
+test("review: strict config rejects typos, unsafe retry, bad sources and icon types", () => {
+  const base =
+    '[telegram]\ntoken_env="TOKEN"\nchat_id=-1001\nallowed_user_ids=[7]\n';
+  for (const extra of [
+    "[turns]\nretry_uncertain=true",
+    "[sync]\nread_bath=2",
+    '[sync]\ninclude_sources=["nonsense"]',
+    "[telegram.icons]\nidle=123",
+    "[wat]\nx=1",
+  ])
+    assert.throws(() => loadConfig(base + extra, { TOKEN: "s" }));
+  assert.throws(
+    () => loadConfig(base + "[turns]\nretry_uncertain=true", { TOKEN: "s" }),
+    /turn\/start.*turn\/steer.*before/,
+  );
+});

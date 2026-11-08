@@ -66,8 +66,8 @@ assumption fails, this document is updated first.
    `turn/started|completed`, `item/started|completed`, `item/agentMessage/delta`,
    `item/reasoning/summaryTextDelta`, `item/commandExecution/outputDelta`, `turn/plan/updated`,
    `thread/queue/changed`, `model/rerouted`, `serverRequest/resolved`, `error`, `warning`.
-   _Verify (§15.2):_ which lifecycle notifications reach every connection and which
-   only subscribed ones.
+   Verified: lifecycle and status notifications reach all initialized connections;
+   turn and item notifications reach subscribed connections only.
 5. Server requests: `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`,
    `item/permissions/requestApproval`, `item/tool/requestUserInput`, `item/tool/call`,
    `mcpServer/elicitation/request`, `account/chatgptAuthTokens/refresh`, `attestation/generate`,
@@ -75,24 +75,24 @@ assumption fails, this document is updated first.
    differ per method (permission approvals require a profile and scope; command
    and file approvals carry context, not a decision list). A `requestUserInput`
    question is `{ id, header, question, isOther, isSecret, options | null }`.
-   _Verify (§15.9):_ whether open requests are re-issued to a new connection on
-   `thread/resume`.
+   Verified for command approvals: open requests are re-issued with the same
+   RPC ID on resume. Other request kinds remain unprobed.
 6. `turn/start.input[]`: `text {text, text_elements[]}`, `localImage {path}`, `image`,
    `localAudio {path}`, `audio`, `skill {name,path}`, `mention`. `turn/start` accepts
    `clientUserMessageId`; the generated `userMessage` item has a `clientId` field;
    `thread/queue/list` returns `QueuedSubmission { id, input, clientUserMessageId }`, so
-   queued inputs are correlatable without echo support. _Verify (§15.6):_ that
-   `clientId` echoes `clientUserMessageId`, and whether `turn/steer` accepts one. No
+   queued inputs are correlatable. Verified: `clientId` echoes
+   `clientUserMessageId` for both start and steer, after asynchronous persistence. No
    generic file input exists. `localAudio` is model audio input, not transcription.
 7. `Thread.status` is runtime status (`notLoaded|idle|active|systemError`), not archive
    state. Archive membership is only observable through `thread/list(archived)` and
-   the archive notifications. `thread/read` establishes existence. _Verify (§15.5):_
-   whether archive, unarchive and rename advance `recencyAt`; §6.6 does not depend
-   on it but its latency does.
+   the archive notifications. `thread/read` establishes existence. Verified:
+   archive, unarchive and rename do not advance `recencyAt`; complete scans
+   provide their reconciliation latency.
 8. `thread/list` is backed by the rollout store, so CLI-created threads appear.
-   _Verify (§15.5):_ whether a `thread/start`ed thread with no turn is listed, and
-   whether the daemon auto-names app-server threads (emits `thread/name/updated`)
-   and whether an explicit `thread/name/set` suppresses that. Verified: explicit
+   Verified: empty started threads are readable but absent from the non-archived
+   list. App-server threads are auto-named; a pre-turn explicit name does not
+   suppress the automatic name. Reapply a user name once per §6.4. Verified: explicit
    naming does not suppress automatic naming; one corrective rename after the
    automatic title remained stable in the live probe.
 9. OpenCodex (`http://127.0.0.1:10101/v1`) serves `POST /v1/audio/transcriptions`
@@ -210,8 +210,9 @@ This keeps a turn that ran between ticks visible without mirroring transcripts
 
 `codex.unsubscribe_idle_hours` defaults to 0 (never unsubscribe) and exists for
 operators who find, from the §15.2 pinning check, that subscriptions hold threads
-in memory. _Verify (§15.2):_ `thread/resume` on a loaded thread is side-effect free;
-whether a subscription pins the thread.
+in memory. Verified: resuming a loaded thread preserves history and runtime state; an
+empty goal notification was observed. Long-term subscription pinning remains
+inconclusive; retain the default of never unsubscribing.
 
 ## 6. Topics and threads
 
@@ -371,7 +372,8 @@ preconditions.
    `forwarded_message_ids` but `opener_deleted=0` (delete), rows in `pending_thread` with
    a persisted opener input (process it), rows in `creating_thread` (if a thread id
    was stored, continue; if not, the input returns to `pending` and a possible
-   duplicate thread is found by discovery and gets its own topic), and unapplied
+   duplicate empty thread is not listed; discovery finds it only after a turn
+   exists (a stored ID is recovered with `thread/read`)), and unapplied
    `desired_name` / `desired_archived` values (re-issue the RPC or Bot API call;
    for orphaned rows the RPC targets `former_thread_id` and no Bot API call is made).
 2. Discovery: page the non-archived list. For each unmapped thread, first look
@@ -393,10 +395,10 @@ preconditions.
    (about 20 requests per 1000 threads) and every mapped thread is classified as
    non-archived, archived or absent; absent ones get `existence_check_pending=1`.
    Mapped threads older than the discovery cutoff are checked by complete ticks
-   only. _Verify (§15.5):_ if archive, unarchive and rename advance `recencyAt`,
-   partial ticks already see them and `full_scan_every_ticks` can be raised; if
-   not, the complete tick is the mechanism and the worst-case latency is
+   only. Verified archive, unarchive and rename do not advance `recencyAt`:
+   complete ticks are the mechanism, with worst-case latency
    `full_scan_every_ticks × interval` (10 minutes by default).
+
 4. Existence: rows with `existence_check_pending=1` or `missing_ticks ≥ 1` get
    `thread/read`, at most `sync.read_batch` (default 20) per tick, oldest flag first;
    the rest keep their flag for the next tick. A successful read clears the flag
