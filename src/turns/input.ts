@@ -497,6 +497,25 @@ export class Inputs {
     );
     return path;
   }
+  async refreshSkills(): Promise<void> {
+    for (const { cwd } of this.store.all<{ cwd: string }>(
+      "SELECT DISTINCT cwd FROM topics WHERE orphaned=0",
+    )) {
+      const cached = this.skills.get(cwd);
+      if (cached && Date.now() - cached.at < 600000) continue;
+      try {
+        const result = await this.codex.call("skills/list", { cwds: [cwd] });
+        this.skills.set(cwd, {
+          at: Date.now(),
+          items: result.data
+            .flatMap((entry) => entry.skills)
+            .filter((skill) => skill.enabled),
+        });
+      } catch (error) {
+        console.error("Skill refresh failed", cwd, String(error));
+      }
+    }
+  }
   async resolveSkill(
     cwd: string,
     text: string,

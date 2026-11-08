@@ -25,6 +25,7 @@ export class BotApi {
     method: string,
     params: Record<string, unknown> = {},
     upload?: { field: string; path: string; filename?: string },
+    signal?: AbortSignal,
   ): Promise<T> {
     let body: FormData | string;
     let headers: Record<string, string> | undefined;
@@ -54,7 +55,10 @@ export class BotApi {
         method: "POST",
         body,
         ...(headers ? { headers } : {}),
-        signal: AbortSignal.timeout(method === "getUpdates" ? 65000 : 60000),
+        signal: AbortSignal.any([
+          AbortSignal.timeout(method === "getUpdates" ? 65000 : 60000),
+          ...(signal ? [signal] : []),
+        ]),
       });
     } catch {
       throw new BotError(0, `Telegram ${method} transport failed`);

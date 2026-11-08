@@ -50,6 +50,9 @@ export class Sync {
   readonly activeTurns = new Map<string, string>();
   private ticks = 0;
   private forceComplete = false;
+  private iconPending = new Map<number, ReturnType<typeof setTimeout>>();
+  private iconDesired = new Map<number, "idle" | "running" | "waiting">();
+  private iconAppliedAt = new Map<number, number>();
   private creating = 0;
   private startedBuffer: Thread[] = [];
   onResume: (topic: Topic) => Promise<void> = async () => {};
@@ -553,13 +556,43 @@ export class Sync {
         this.store.run(`DELETE FROM ${table} WHERE thread_id=?`, threadId);
     });
   }
+  close(): void {
+    for (const timer of this.iconPending.values()) clearTimeout(timer);
+    this.iconPending.clear();
+  }
   async icon(id: number, state: "idle" | "running" | "waiting"): Promise<void> {
-    const row = this.topic(id);
-    const emoji = this.config.telegram.icons[state];
-    if (!emoji || row.orphaned || row.message_thread_id === null) return;
+    if (!this.config.telegram.icons[state]) return;
+    this.iconDesired.set(id, state);
+    if (this.iconPending.has(id)) return;
+    const wait = Math.max(
+      0,
+      (this.iconAppliedAt.get(id) ?? 0) + 5000 - Date.now(),
+    );
+    if (wait) {
+      const timer = setTimeout(() => {
+        this.iconPending.delete(id);
+        void this.applyIcon(id).catch((error) =>
+          console.error("Icon update failed", String(error)),
+        );
+      }, wait);
+      timer.unref();
+      this.iconPending.set(id, timer);
+      return;
+    }
+    await this.applyIcon(id);
+  }
+  private async applyIcon(id: number): Promise<void> {
+    const state = this.iconDesired.get(id);
+    if (!state) return;
+    const row = this.store.get<Topic>("SELECT * FROM topics WHERE id=?", id);
+    if (!row || row.orphaned || row.message_thread_id === null) return;
+    this.iconAppliedAt.set(id, Date.now());
     await this.sender.action(
       "editForumTopic",
-      { message_thread_id: row.message_thread_id, icon_custom_emoji_id: emoji },
+      {
+        message_thread_id: row.message_thread_id,
+        icon_custom_emoji_id: this.config.telegram.icons[state],
+      },
       4,
       `icon:${id}`,
     );

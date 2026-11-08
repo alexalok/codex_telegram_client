@@ -11,6 +11,7 @@ export function topicKey(message?: Partial<Message>): number {
 export class Poller {
   readonly workers = new KeyedWorkers();
   private polling = false;
+  private drainSecrets: { update: Update; requestId: number }[] = [];
   private processing = new Set<number>();
   private otherChats = new Set<number>();
   onUpdate: (update: Update) => Promise<void> = async () => {};
@@ -124,6 +125,10 @@ export class Poller {
       this.store.journal(entries);
       this.store.setState("downtime_counts", JSON.stringify([...this.skipped]));
     });
+    if (drain) {
+      this.drainSecrets.push(...secrets);
+      return;
+    }
     for (const { update, requestId } of secrets)
       try {
         await this.onSecret(update, requestId);
@@ -131,12 +136,18 @@ export class Poller {
         console.error("Secret reply handling failed", String(error));
       }
   }
-  async drainStartup(): Promise<void> {
+  async drainStartup(signal?: AbortSignal): Promise<void> {
     for (;;) {
-      const batch = await this.fetch(0);
+      const batch = await this.fetch(0, signal);
       await this.ingest(batch, true);
       if (!batch.length) break;
     }
+    for (const { update, requestId } of this.drainSecrets.splice(0))
+      try {
+        await this.onSecret(update, requestId);
+      } catch (error) {
+        console.error("Secret drain failed", String(error));
+      }
   }
   async process(): Promise<void> {
     const rows = this.store.all<{ json: string }>(
@@ -177,13 +188,18 @@ export class Poller {
       }),
     );
   }
-  private fetch(timeout: number): Promise<Update[]> {
-    return this.api.call("getUpdates", {
-      offset: Number(this.store.getState("last_update_id") ?? -1) + 1,
-      limit: 100,
-      timeout,
-      allowed_updates: ["message", "callback_query"],
-    });
+  private fetch(timeout: number, signal?: AbortSignal): Promise<Update[]> {
+    return this.api.call(
+      "getUpdates",
+      {
+        offset: Number(this.store.getState("last_update_id") ?? -1) + 1,
+        limit: 100,
+        timeout,
+        allowed_updates: ["message", "callback_query"],
+      },
+      undefined,
+      signal,
+    );
   }
   async run(signal: AbortSignal): Promise<void> {
     if (this.polling) throw Error("Poller already running");
@@ -192,7 +208,7 @@ export class Poller {
     try {
       while (!signal.aborted) {
         try {
-          const batch = await this.fetch(50);
+          const batch = await this.fetch(50, signal);
           await this.ingest(batch, false);
           backoff = 1000;
           void this.process().catch((error) =>
