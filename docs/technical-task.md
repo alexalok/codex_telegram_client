@@ -1071,8 +1071,8 @@ with a budget model calibrated by §15.4; fault injection where stated.
 - D5 Voice through OpenCodex HTTP transcription; Codex-native paths deferred.
 - D6 `/get_<slug>` command entities instead of `/get file-name.txt` (tappable commands
   cannot carry spaces, dots or hyphens); suffixing follows the requested
-  `file-name-1.txt` shape. Needs the user's confirmation. Alternative: an inline
-  "📎 report.pdf" button per message.
+  `file-name-1.txt` shape. Confirmed by the user; the inline-button alternative is
+  dropped.
 - D7 Archived threads never seen by the group are not backfilled as closed
   topics.
 - D8 Automatic re-send of an input whose delivery is uncertain is off by default
