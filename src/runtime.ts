@@ -650,7 +650,11 @@ export class ClientRuntime {
     this.codex.off("notification", this.handleNotification);
     this.codex.off("request", this.handleRequest);
     this.codex.off("disconnected", this.handleDisconnect);
-    await Promise.allSettled(this.loops);
+    this.codex.close();
+    await Promise.allSettled([
+      ...this.loops,
+      ...(this.reconnecting ? [this.reconnecting] : []),
+    ]);
     await this.poller.workers.drain();
     await this.notifications.drain();
   }

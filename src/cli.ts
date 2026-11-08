@@ -78,7 +78,6 @@ async function main(): Promise<void> {
   const stop = async () => {
     if (stopping) return;
     stopping = true;
-    codex.close();
     await runtime.stop();
     store.close();
     process.exit(0);

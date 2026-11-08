@@ -71,6 +71,7 @@ test("S7_restart_reuses_topic_send_attempt_and_persisted_opener_exactly_once", a
     };
     await assert.rejects(first.update(update), /injected/);
     await first.stop();
+    await h.client.connect();
     const second = new ClientRuntime(h.store, h.client, h.sender, h.config, 42);
     await second.inputs.recoverCreations();
     await second.update(update);
@@ -113,6 +114,27 @@ test("startup_drain_applies_service_intents_before_output_and_shutdown_stops_pol
     const ended = polls;
     await new Promise((r) => setTimeout(r, 20));
     assert.equal(polls, ended);
+  } finally {
+    await h.close();
+  }
+});
+
+test("shutdown_closes_daemon_without_starting_reconnect", async () => {
+  const h = await harness();
+  try {
+    h.setBotHandler((method) => {
+      if (method === "getUpdates") return [];
+      if (method === "setMyCommands") return true;
+    });
+    let reconnects = 0;
+    h.client.reconnect = async () => {
+      reconnects++;
+    };
+    const app = new ClientRuntime(h.store, h.client, h.sender, h.config, 42);
+    await app.start();
+    await app.stop();
+    assert.equal(h.client.connected, false);
+    assert.equal(reconnects, 0);
   } finally {
     await h.close();
   }
