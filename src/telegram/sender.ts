@@ -1,4 +1,5 @@
 import type { Config } from "../config/index.js";
+import { stripHtml } from "../render/index.js";
 import { KeyedWorkers, type SendRow, type Store } from "../store/index.js";
 import { BotApi, BotError } from "./api.js";
 import { type Bucket, SendQueue } from "./queue.js";
@@ -16,6 +17,33 @@ export class Sender {
     readonly api: BotApi,
     readonly queue: SendQueue,
   ) {}
+  private async htmlCall<T>(
+    method: string,
+    params: Record<string, unknown>,
+    upload?: SendSpec["upload"],
+  ): Promise<T> {
+    try {
+      return await this.api.call<T>(method, params, upload);
+    } catch (error) {
+      if (
+        !(error instanceof BotError) ||
+        error.code !== 400 ||
+        params.parse_mode !== "HTML" ||
+        !/can't parse entities|unsupported start tag|can't find end tag/i.test(
+          error.message,
+        )
+      )
+        throw error;
+      const fallback = { ...params };
+      delete fallback.parse_mode;
+      if (typeof fallback.text === "string")
+        fallback.text = stripHtml(fallback.text);
+      if (typeof fallback.caption === "string")
+        fallback.caption = stripHtml(fallback.caption);
+      // A definite parse rejection created nothing; retry on the same intent.
+      return this.api.call<T>(method, fallback, upload);
+    }
+  }
   async send<T>(
     kind: string,
     owner: string,
@@ -40,7 +68,7 @@ export class Sender {
           const result = await this.queue.add({
             lane: spec.lane ?? 1,
             bucket: "sends",
-            run: () => this.api.call<T>(spec.method, spec.params, spec.upload),
+            run: () => this.htmlCall<T>(spec.method, spec.params, spec.upload),
           });
           this.store.finishSend(row.id, result);
           return result as T;
@@ -50,7 +78,21 @@ export class Sender {
             error.topicMissing &&
             topicId !== null
           ) {
-            await this.onTopicMissing(topicId);
+            this.store.failSend(row.id);
+            try {
+              await this.onTopicMissing(topicId);
+            } catch {
+              console.error(
+                "Topic orphaning RPC failed; its durable intent will be retried",
+                topicId,
+              );
+            }
+            throw error;
+          }
+          if (
+            !(error instanceof BotError) ||
+            !(error.code === 0 || error.code >= 500)
+          ) {
             this.store.failSend(row.id);
             throw error;
           }
@@ -81,7 +123,7 @@ export class Sender {
       revision,
       run: async () => {
         try {
-          await this.api.call("editMessageText", {
+          await this.htmlCall("editMessageText", {
             message_id: messageId,
             ...params,
           });
@@ -91,8 +133,16 @@ export class Sender {
             error instanceof BotError &&
             error.topicMissing &&
             topicId !== null
-          )
-            await this.onTopicMissing(topicId);
+          ) {
+            try {
+              await this.onTopicMissing(topicId);
+            } catch {
+              console.error(
+                "Topic orphaning RPC failed; its durable intent will be retried",
+                topicId,
+              );
+            }
+          }
           throw error;
         }
       },

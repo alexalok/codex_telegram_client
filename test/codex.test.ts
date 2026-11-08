@@ -355,3 +355,16 @@ test("version mismatch warns once per process and never prevents connection", as
   assert.equal((await readFile(calls, "utf8")).trim(), "call");
   assert.equal(s.connections(), 2);
 });
+
+test("version comparison runs after handshake readiness", async (t) => {
+  const s = await server(t);
+  let readyDuringCheck = false;
+  const c = client(t, s.path, {
+    checkVersion: async () => {
+      readyDuringCheck = c.connected;
+      return undefined;
+    },
+  });
+  await c.connect();
+  assert.equal(readyDuringCheck, true);
+});

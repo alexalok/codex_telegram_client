@@ -206,6 +206,18 @@ export class CodexClient extends EventEmitter<CodexEvents> {
       );
       const response = (await initialization) as InitializeResponse;
       clearTimeout(initializeTimer);
+      if (connection.closed || this.connection !== connection)
+        throw new ConnectionLost();
+      await new Promise<void>((resolve, reject) =>
+        socket.send(
+          JSON.stringify({ jsonrpc: "2.0", method: "initialized" }),
+          (error) => (error ? reject(error) : resolve()),
+        ),
+      );
+      if (connection.closed || this.connection !== connection)
+        throw new ConnectionLost();
+      connection.ready = true;
+      this.emit("connected", response);
       if (!this.versionCheckStarted) {
         this.versionCheckStarted = true;
         try {
@@ -220,16 +232,6 @@ export class CodexClient extends EventEmitter<CodexEvents> {
       }
       if (connection.closed || this.connection !== connection)
         throw new ConnectionLost();
-      await new Promise<void>((resolve, reject) =>
-        socket.send(
-          JSON.stringify({ jsonrpc: "2.0", method: "initialized" }),
-          (error) => (error ? reject(error) : resolve()),
-        ),
-      );
-      if (connection.closed || this.connection !== connection)
-        throw new ConnectionLost();
-      connection.ready = true;
-      this.emit("connected", response);
       return response;
     } catch (error) {
       this.cleanup(
