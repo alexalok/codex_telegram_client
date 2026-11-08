@@ -133,3 +133,75 @@ test("review: 429 retry leaves one durable send attempt", async () => {
     await h.close();
   }
 });
+test("review2_free_edit_bucket_is_not_blocked_by_throttled_send", async () => {
+  let now = 0;
+  const times: { name: string; at: number }[] = [];
+  const queue = new SendQueue(
+    { sends: 1, edits: 60, presence: 60 },
+    {
+      now: () => now,
+      sleep: async (ms) => {
+        now += ms;
+      },
+    },
+  );
+  await queue.add({ lane: 1, bucket: "sends", run: async () => {} });
+  const send = queue.add({
+    lane: 1,
+    bucket: "sends",
+    run: async () => {
+      times.push({ name: "send", at: now });
+    },
+  });
+  const edit = queue.add({
+    lane: 3,
+    bucket: "edits",
+    run: async () => {
+      times.push({ name: "edit", at: now });
+    },
+  });
+  await Promise.all([send, edit]);
+  assert.deepEqual(times, [
+    { name: "edit", at: 0 },
+    { name: "send", at: 60000 },
+  ]);
+});
+test("review2_poller_retries_network_error_and_finishes_failed_update_once", async () => {
+  const store = new Store(":memory:");
+  const api = new BotApi("fake", -100);
+  const controller = new AbortController();
+  let calls = 0;
+  api.call = async () => {
+    if (calls++ === 0) throw new BotError(0, "network");
+    controller.abort();
+    return [] as never;
+  };
+  const poller = new Poller(store, api, [7], 42);
+  await poller.run(controller.signal);
+  assert.equal(calls, 2);
+  let attempts = 0;
+  poller.onUpdate = async () => {
+    attempts++;
+    throw Error("definite input failure");
+  };
+  await poller.ingest(
+    [
+      {
+        update_id: 5,
+        message: {
+          message_id: 1,
+          date: 1,
+          chat: { id: -100 },
+          from: { id: 7 },
+          text: "bad",
+        },
+      },
+    ],
+    false,
+  );
+  await poller.process();
+  await poller.process();
+  assert.equal(attempts, 1);
+  assert.equal(store.get("SELECT state FROM updates")?.state, "processed");
+  store.close();
+});

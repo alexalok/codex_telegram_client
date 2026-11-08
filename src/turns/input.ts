@@ -2,10 +2,16 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { basename, join, parse } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CodexClient, ConnectionLost, RpcError } from "../codex/client.js";
+import { CodexClient, ConnectionLost } from "../codex/client.js";
 import type { SkillMetadata } from "../codex/generated/v2/SkillMetadata.js";
 import type { TextElement } from "../codex/generated/v2/TextElement.js";
 import type { UserInput } from "../codex/generated/v2/UserInput.js";
+import {
+  endedSteer,
+  mismatchedSteer,
+  queueAdd,
+  queueList,
+} from "../codex/protocol.js";
 import type { Config } from "../config/index.js";
 import type { Store } from "../store/index.js";
 import type { Sync, Topic } from "../sync/index.js";
@@ -21,25 +27,50 @@ export interface InputRow {
   state: string;
   attempts: number;
   turn_id: string | null;
+  created_at: number;
 }
 export function flatten(text: string, entities: Entity[] = []): string {
-  let result = text;
-  for (const entity of [...entities].sort((a, b) => b.offset - a.offset)) {
-    const value = text.slice(entity.offset, entity.offset + entity.length);
-    let rendered = value;
-    if (entity.type === "code") rendered = `\`${value}\``;
-    else if (entity.type === "pre")
-      rendered = `\`\`\`${entity.language ?? ""}\n${value}\n\`\`\``;
-    else if (entity.type === "text_link")
-      rendered = `[${value}](${entity.url ?? ""})`;
-    result =
-      result.slice(0, entity.offset) +
-      rendered +
-      result.slice(entity.offset + entity.length);
-  }
-  return result.replace(/^\/(\w+)@\w+/, "/$1");
+  const supported = entities
+    .filter(
+      (entity) =>
+        ["code", "pre", "text_link"].includes(entity.type) &&
+        entity.offset >= 0 &&
+        entity.length > 0 &&
+        entity.offset + entity.length <= text.length,
+    )
+    .sort((a, b) => a.offset - b.offset || b.length - a.length);
+  const render = (start: number, end: number, list: Entity[]): string => {
+    let output = "";
+    let position = start;
+    for (const entity of list) {
+      if (entity.offset < position || entity.offset + entity.length > end)
+        continue;
+      output += text.slice(position, entity.offset);
+      const stop = entity.offset + entity.length;
+      const children = list.filter(
+        (child) =>
+          child !== entity &&
+          child.offset >= entity.offset &&
+          child.offset + child.length <= stop,
+      );
+      const value =
+        entity.type === "text_link"
+          ? render(entity.offset, stop, children)
+          : text.slice(entity.offset, stop);
+      output +=
+        entity.type === "code"
+          ? `\`${value}\``
+          : entity.type === "pre"
+            ? `\`\`\`${entity.language ?? ""}\n${value}\n\`\`\``
+            : `[${value}](${entity.url ?? ""})`;
+      position = stop;
+    }
+    return output + text.slice(position, end);
+  };
+  return render(0, text.length, supported).replace(/^\/(\w+)@\w+/, "/$1");
 }
 export class Inputs {
+  botId = 0;
   private skills = new Map<string, { at: number; items: SkillMetadata[] }>();
   transcribe: (
     bytes: Uint8Array,
@@ -66,6 +97,39 @@ export class Inputs {
   async accept(update: Update): Promise<void> {
     const message = update.message;
     if (!message?.from) return;
+    const command = /^\/(\w+)(?:@\w+)?(?:\s|$)/.exec(message.text ?? "")?.[1];
+    if (
+      command &&
+      ([
+        "get",
+        "stop",
+        "status",
+        "sync",
+        "new",
+        "model",
+        "effort",
+        "archive",
+      ].includes(command) ||
+        command.startsWith("get_"))
+    ) {
+      await this.sender.send(
+        "notice",
+        `reserved:${update.update_id}`,
+        0,
+        null,
+        {
+          method: "sendMessage",
+          params: {
+            message_thread_id: message.message_thread_id,
+            text: command.startsWith("get")
+              ? "not found"
+              : "Client command is unavailable in this input-only context",
+          },
+        },
+      );
+      return;
+    }
+
     const linked = this.store.get<{ input_id: number }>(
       "SELECT input_id FROM input_updates WHERE update_id=?",
       update.update_id,
@@ -138,7 +202,7 @@ export class Inputs {
           id,
           update.message?.message_id ?? 0,
         );
-      if (topic.create_state === "creating_topic")
+      if (!message.message_thread_id || message.message_thread_id === 1)
         this.store.run(
           "UPDATE topics SET opener_input_id=? WHERE id=?",
           id,
@@ -165,7 +229,13 @@ export class Inputs {
         return;
       }
       if (input.state === "assembling") {
-        await this.assemble(input, topic);
+        try {
+          await this.assemble(input, topic);
+        } catch (error) {
+          if (error instanceof ConnectionLost) return;
+          await this.fail(input, topic, error);
+          return;
+        }
         input = this.row(id);
       }
       if (topic.opener_input_id === id) {
@@ -214,10 +284,73 @@ export class Inputs {
             topic.id,
           );
       }
+      const transcript = this.store.get<{
+        id: number;
+        payload: string;
+        state: string;
+      }>(
+        "SELECT * FROM sends WHERE owner_kind='transcript' AND owner_id=?",
+        String(id),
+      );
+      if (transcript && transcript.state !== "done") {
+        topic = this.sync.topic(topic.id);
+        const spec = JSON.parse(
+          transcript.payload,
+        ) as import("../telegram/sender.js").SendSpec;
+        spec.params.message_thread_id = topic.message_thread_id ?? undefined;
+        if (topic.forwarded_message_ids)
+          spec.params.reply_parameters = {
+            message_id: (
+              JSON.parse(topic.forwarded_message_ids) as number[]
+            )[0],
+          };
+        this.store.run(
+          "UPDATE sends SET payload=? WHERE id=?",
+          JSON.stringify(spec),
+          transcript.id,
+        );
+        try {
+          await this.sender.send("transcript", String(id), 0, topic.id, spec);
+        } catch (error) {
+          await this.fail(input, topic, error);
+          return;
+        }
+      }
       if (!this.codex.connected) return;
-      topic = await this.sync.ensureThread(topic.id);
+      try {
+        topic = await this.sync.ensureThread(topic.id);
+      } catch (error) {
+        if (error instanceof ConnectionLost) return;
+        await this.fail(input, topic, error);
+        return;
+      }
       await this.onAccepted(topic, input);
       await this.send(input, topic);
+    });
+  }
+  private async fail(
+    input: InputRow,
+    topic: Topic,
+    error: unknown,
+  ): Promise<void> {
+    this.store.run("UPDATE inputs SET state='failed' WHERE id=?", input.id);
+    const message = this.store.get<{ message_id: number }>(
+      "SELECT message_id FROM input_updates WHERE input_id=? ORDER BY update_id LIMIT 1",
+      input.id,
+    );
+    await this.sender.send("notice", `input-failed:${input.id}`, 0, topic.id, {
+      method: "sendMessage",
+      params: {
+        message_thread_id: topic.message_thread_id ?? undefined,
+        reply_parameters: message
+          ? { message_id: message.message_id }
+          : undefined,
+        text: String(error).replaceAll(
+          this.config.telegram.token,
+          "[redacted]",
+        ),
+      },
+      lane: 1,
     });
   }
   async assemble(input: InputRow, topic: Topic): Promise<void> {
@@ -237,7 +370,7 @@ export class Inputs {
         message.entities ?? message.caption_entities,
       );
       if (
-        message.reply_to_message?.from?.is_bot &&
+        message.reply_to_message?.from?.id === this.botId &&
         message.reply_to_message.text
       )
         part = `${message.reply_to_message.text
@@ -276,7 +409,7 @@ export class Inputs {
           !!message.voice,
         );
         text += (text ? "\n" : "") + transcript;
-        await this.sender.send("transcript", String(input.id), 0, topic.id, {
+        this.store.sendIntent("transcript", String(input.id), 0, topic.id, {
           method: "sendMessage",
           params: {
             message_thread_id: topic.message_thread_id ?? undefined,
@@ -296,6 +429,11 @@ export class Inputs {
           name: skill.skill.name,
           path: skill.skill.path,
         });
+        const removed = Buffer.byteLength(text) - Buffer.byteLength(skill.rest);
+        for (const span of spans) {
+          span.byteRange.start -= removed;
+          span.byteRange.end -= removed;
+        }
         text = skill.rest;
       }
       if (text) payload.unshift({ type: "text", text, text_elements: spans });
@@ -333,8 +471,11 @@ export class Inputs {
       media.file_name ??
       `${message.photo ? "image" : "file"}-${message.message_id}.${parse(fallback).ext.slice(1)}`
     ).replace(/[\\/\x00-\x1f\x7f]/g, "");
-    if (name.includes("..") || !name) name = fallback;
-    while (Buffer.byteLength(name) > 200) name = name.slice(0, -1);
+    if (name.includes("..") || name === "." || !name)
+      name = `${message.photo ? "image" : "file"}-${message.message_id}${parse(fallback).ext}`;
+    const points = Array.from(name);
+    while (Buffer.byteLength(points.join("")) > 200) points.pop();
+    name = points.join("");
     const parsed = parse(name);
     let path = "";
     for (let n = 0; ; n++) {
@@ -393,10 +534,23 @@ export class Inputs {
   }
   async send(input: InputRow, topic: Topic): Promise<void> {
     if (!topic.thread_id) return;
-    const running = this.store.get<{ turn_id: string }>(
-      "SELECT turn_id FROM turns WHERE thread_id=? AND completed_at IS NULL ORDER BY started_at DESC LIMIT 1",
-      topic.thread_id,
-    );
+    let active = this.sync.activeTurns.get(topic.thread_id);
+    if (!active) {
+      const current = await this.codex.call("thread/read", {
+        threadId: topic.thread_id,
+        includeTurns: false,
+      });
+      if (current.thread.status.type === "active") {
+        const page = await this.codex.call("thread/turns/list", {
+          threadId: topic.thread_id,
+          itemsView: "summary",
+          limit: 1,
+        });
+        active = page.data.find((turn) => turn.status === "inProgress")?.id;
+        if (active) this.sync.activeTurns.set(topic.thread_id, active);
+      }
+    }
+    const running = active ? { turn_id: active } : undefined;
     const operation = running ? this.config.turns.busy_policy : "start";
     this.store.run(
       "UPDATE inputs SET operation=?,state='in_flight',attempts=attempts+1 WHERE id=?",
@@ -410,8 +564,7 @@ export class Inputs {
     };
     try {
       let turnId: string | null = null;
-      if (operation === "queue")
-        await this.codex.request("thread/queue/add", params);
+      if (operation === "queue") await queueAdd(this.codex, params);
       else if (operation === "steer" && running) {
         try {
           turnId = (
@@ -421,20 +574,26 @@ export class Inputs {
             })
           ).turnId;
         } catch (error) {
-          if (
-            !(error instanceof RpcError) ||
-            !/no active turn|not running|turn.*ended|turn.*mismatch/i.test(
-              error.message,
-            )
-          )
-            throw error;
-          this.store.run(
-            "UPDATE inputs SET operation='start' WHERE id=?",
-            input.id,
-          );
-          turnId = (await this.codex.call("turn/start", params)).turn.id;
+          const current = mismatchedSteer(error);
+          if (current) {
+            this.sync.activeTurns.set(topic.thread_id, current);
+            turnId = (
+              await this.codex.call("turn/steer", {
+                ...params,
+                expectedTurnId: current,
+              })
+            ).turnId;
+          } else if (endedSteer(error)) {
+            this.sync.activeTurns.delete(topic.thread_id);
+            this.store.run(
+              "UPDATE inputs SET operation='start' WHERE id=?",
+              input.id,
+            );
+            turnId = (await this.codex.call("turn/start", params)).turn.id;
+          } else throw error;
         }
       } else turnId = (await this.codex.call("turn/start", params)).turn.id;
+      if (turnId) this.sync.activeTurns.set(topic.thread_id, turnId);
       this.store.transaction(() => {
         this.store.run(
           "UPDATE inputs SET state='sent',turn_id=?,sent_at=? WHERE id=?",
@@ -456,13 +615,8 @@ export class Inputs {
         error instanceof ConnectionLost ? "uncertain" : "failed",
         input.id,
       );
-      if (error instanceof ConnectionLost)
-        await this.sync.notice(
-          topic,
-          `uncertain:${input.id}`,
-          "I can't tell whether this reached Codex; resend if needed",
-        );
-      else {
+      if (error instanceof ConnectionLost) return;
+      {
         await this.sync.notice(topic, `input-error:${input.id}`, String(error));
         throw error;
       }
@@ -478,14 +632,18 @@ export class Inputs {
     for (const input of this.store.all<InputRow>(
       "SELECT * FROM inputs WHERE state IN ('assembling','pending') ORDER BY id",
     ))
-      await this.process(input.id);
+      try {
+        await this.process(input.id);
+      } catch (error) {
+        console.error("Input recovery failed", input.id, String(error));
+      }
   }
   async recoverUncertain(): Promise<void> {
     this.store.run(
       "UPDATE inputs SET state='uncertain' WHERE state='in_flight'",
     );
     for (const input of this.store.all<InputRow>(
-      "SELECT * FROM inputs WHERE state='uncertain'",
+      "SELECT * FROM inputs WHERE state='uncertain' AND NOT EXISTS (SELECT 1 FROM sends WHERE owner_kind='notice' AND owner_id='uncertain:'||inputs.id AND state='done')",
     )) {
       const topic = this.sync.topic(input.topic_id);
       if (!topic.thread_id || topic.orphaned || topic.codex_archived) continue;
@@ -505,16 +663,17 @@ export class Inputs {
             )
           )
             found = turn.id;
-        cursor = result.nextCursor;
+        cursor = result.data.some(
+          (turn) =>
+            turn.startedAt !== null &&
+            turn.startedAt * 1000 < input.created_at - 5000,
+        )
+          ? null
+          : result.nextCursor;
       } while (cursor && !found);
       if (!found && input.operation === "queue") {
-        const result = (await this.codex.request("thread/queue/list", {
-          threadId: topic.thread_id,
-        })) as {
-          data?: { clientUserMessageId: string | null }[];
-          items?: { clientUserMessageId: string | null }[];
-        };
-        queued = (result.data ?? result.items ?? []).some(
+        const result = await queueList(this.codex, topic.thread_id);
+        queued = result.data.some(
           (item) => item.clientUserMessageId === input.client_user_message_id,
         );
       }

@@ -59,13 +59,21 @@ export class BotApi {
     } catch {
       throw new BotError(0, `Telegram ${method} transport failed`);
     }
-    const result = (await response.json()) as {
+    let result: {
       ok: boolean;
       result: T;
       error_code?: number;
       description?: string;
       parameters?: { retry_after?: number };
     };
+    try {
+      result = (await response.json()) as typeof result;
+    } catch {
+      throw new BotError(
+        response.status >= 500 ? response.status : 502,
+        `Telegram ${method} returned an invalid JSON response`,
+      );
+    }
     if (!result.ok)
       throw new BotError(
         result.error_code ?? response.status,

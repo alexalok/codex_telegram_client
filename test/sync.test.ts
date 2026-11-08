@@ -114,10 +114,13 @@ test("S8_pending_rename_survives_archive_and_applies_only_after_real_unarchive",
     const row = sync.byThread("a");
     assert.ok(row);
     sync.nameIntent(row.id, "New name", "telegram");
-    await sync.daemon("thread/archived", { threadId: "a" });
+    await sync.daemon({ method: "thread/archived", params: { threadId: "a" } });
     assert.equal(sync.topic(row.id).desired_name_applied_at, null);
     assert.equal(sync.topic(row.id).tg_closed, 1);
-    await sync.daemon("thread/unarchived", { threadId: "a" });
+    await sync.daemon({
+      method: "thread/unarchived",
+      params: { threadId: "a" },
+    });
     assert.ok(sync.topic(row.id).desired_name_applied_at);
     assert.equal(
       h.calls.filter((x) => x.method === "thread/name/set").at(-1)?.params.name,
@@ -136,14 +139,42 @@ test("S23_orphan_tombstone_blocks_old_discovery_and_recreates_on_unarchive", asy
     const row = sync.byThread("a");
     assert.ok(row);
     await sync.orphan(row.id, "topic deleted");
-    await sync.daemon("thread/archived", { threadId: "a" });
+    await sync.daemon({ method: "thread/archived", params: { threadId: "a" } });
     assert.equal(sync.byThread("a"), undefined);
     h.archived.delete("a");
     await sync.reconcile(true);
     assert.equal(sync.byThread("a"), undefined);
-    await sync.daemon("thread/unarchived", { threadId: "a" });
+    await sync.daemon({
+      method: "thread/unarchived",
+      params: { threadId: "a" },
+    });
     assert.ok(sync.byThread("a"));
     assert.equal(h.store.all("SELECT * FROM topics").length, 2);
+  } finally {
+    await h.close();
+  }
+});
+test("review2_failed_intent_does_not_block_other_topics_or_absence_orphan", async () => {
+  const h = await harness();
+  try {
+    h.addThread("bad");
+    const sync = new Sync(h.store, h.client, h.sender, h.config);
+    await sync.reconcile(true);
+    const bad = sync.byThread("bad");
+    assert.ok(bad);
+    sync.nameIntent(bad.id, "pending", "telegram");
+    h.setHandler((method, p) => {
+      if (method === "thread/name/set" && p.threadId === "bad")
+        throw Error("injected permanent rename failure");
+    });
+    h.addThread("good");
+    await sync.reconcile(true);
+    assert.ok(sync.byThread("good"));
+    h.threads.delete("bad");
+    await sync.reconcile(true);
+    await sync.reconcile(true);
+    assert.equal(sync.topic(bad.id).orphan_cause, "thread absent");
+    assert.equal(sync.topic(bad.id).desired_name, null);
   } finally {
     await h.close();
   }

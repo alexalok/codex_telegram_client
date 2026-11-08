@@ -116,3 +116,23 @@ test("review: strict config rejects typos, unsafe retry, bad sources and icon ty
     /turn\/start.*turn\/steer.*before/,
   );
 });
+test("review2_uncertain_input_journal_prunes_after_notice_is_delivered", () => {
+  const db = new Store(":memory:");
+  try {
+    db.journal([{ update_id: 1 }], 0, "processed");
+    db.run(
+      "INSERT INTO inputs(topic_id,user_id,client_user_message_id,state,created_at) VALUES(1,7,'uncertain','uncertain',0)",
+    );
+    db.run("INSERT INTO input_updates VALUES(1,1,1)");
+    db.prune(10 * 86400000);
+    assert.equal(db.all("SELECT * FROM updates").length, 1);
+    const send = db.sendIntent("notice", "uncertain:1", 0, 1, {
+      text: "resend",
+    });
+    db.finishSend(send.id, {});
+    db.prune(10 * 86400000);
+    assert.equal(db.all("SELECT * FROM updates").length, 0);
+  } finally {
+    db.close();
+  }
+});

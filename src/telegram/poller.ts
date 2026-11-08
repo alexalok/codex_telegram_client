@@ -28,7 +28,18 @@ export class Poller {
     readonly botId: number,
     readonly startedAt = Date.now(),
   ) {
-    this.previousPollAt = Number(store.getState("last_poll_at") ?? startedAt);
+    const existingCounts = JSON.parse(
+      store.getState("downtime_counts") ?? "[]",
+    ) as unknown[];
+    this.previousPollAt = Number(
+      existingCounts.length
+        ? (store.getState("downtime_previous_poll") ?? startedAt)
+        : (store.getState("last_poll_at") ?? startedAt),
+    );
+    if (!existingCounts.length) {
+      store.setState("downtime_batch", startedAt);
+      store.setState("downtime_previous_poll", this.previousPollAt);
+    }
     for (const [key, value] of JSON.parse(
       store.getState("downtime_counts") ?? "[]",
     ) as [number, { count: number; from: number; to: number }][])

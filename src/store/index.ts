@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import {
   DatabaseSync,
@@ -49,6 +49,9 @@ export class Store {
         this.db.exec(`PRAGMA user_version=${version + index + 1}`);
       }),
     );
+    if (path !== ":memory:")
+      for (const suffix of ["", "-wal", "-shm"])
+        if (existsSync(path + suffix)) chmodSync(path + suffix, 0o600);
   }
   run(sql: string, ...args: SQLInputValue[]) {
     return this.prepare(sql).run(...args);
@@ -196,7 +199,7 @@ export class Store {
   prune(now = Date.now()): void {
     this.transaction(() => {
       const ids = this.all<{ update_id: number }>(
-        "SELECT update_id FROM updates u WHERE state IN ('processed','skipped') AND received_at<? AND NOT EXISTS (SELECT 1 FROM input_updates l JOIN inputs i ON i.id=l.input_id WHERE l.update_id=u.update_id AND i.state IN ('assembling','pending','in_flight','uncertain'))",
+        "SELECT update_id FROM updates u WHERE state IN ('processed','skipped') AND received_at<? AND NOT EXISTS (SELECT 1 FROM input_updates l JOIN inputs i ON i.id=l.input_id WHERE l.update_id=u.update_id AND (i.state IN ('assembling','pending','in_flight') OR (i.state='uncertain' AND NOT EXISTS (SELECT 1 FROM sends WHERE owner_kind='notice' AND owner_id='uncertain:'||i.id AND state='done'))))",
         now - 7 * 86400000,
       );
       for (const { update_id } of ids) {

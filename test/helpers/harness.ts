@@ -89,7 +89,8 @@ export async function harness() {
             case "thread/read":
             case "thread/resume": {
               const thread = threads.get(f.params.threadId);
-              if (!thread) throw Error("thread not found");
+              if (!thread)
+                throw Error(`thread not loaded: ${f.params.threadId}`);
               result = { thread };
               break;
             }
@@ -139,7 +140,10 @@ export async function harness() {
         peer.send(
           JSON.stringify({
             id: f.id,
-            error: { code: -32600, message: String(error) },
+            error: {
+              code: -32600,
+              message: error instanceof Error ? error.message : String(error),
+            },
           }),
         );
       }

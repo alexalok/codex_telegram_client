@@ -164,6 +164,13 @@ export class Sender {
           return await this.api.call(method, params);
         } catch (error) {
           if (error instanceof BotError && error.notModified) return true;
+          if (
+            error instanceof BotError &&
+            method === "deleteMessage" &&
+            error.code === 400 &&
+            /message to delete not found/i.test(error.message)
+          )
+            return true;
           throw error;
         }
       },

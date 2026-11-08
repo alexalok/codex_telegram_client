@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { parse } from "smol-toml";
+import { sourceKinds } from "../codex/protocol.js";
 export function loadConfig(
   text: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -111,18 +112,7 @@ export function loadConfig(
         typeof value !== "string"
       )
         throw Error(`Invalid telegram.icons.${key}`);
-  const validSources = [
-    "cli",
-    "vscode",
-    "exec",
-    "appServer",
-    "unknown",
-    "subAgent",
-    "subAgentReview",
-    "subAgentCompact",
-    "subAgentThreadSpawn",
-    "subAgentOther",
-  ];
+  const validSources: readonly string[] = sourceKinds;
   if (
     strings("sync", "include_sources", []).some(
       (x) => !validSources.includes(x),

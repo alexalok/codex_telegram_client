@@ -24,14 +24,20 @@ test("S2_manual_topic_starts_on_message_and_preserves_user_title_once", async ()
     const topic = sync.byTelegram(40);
     assert.ok(topic?.thread_id);
     assert.equal(h.calls.filter((x) => x.method === "thread/start").length, 1);
-    await sync.daemon("thread/name/updated", {
-      threadId: topic.thread_id,
-      threadName: "Automatic",
+    await sync.daemon({
+      method: "thread/name/updated",
+      params: {
+        threadId: topic.thread_id,
+        threadName: "Automatic",
+      },
     });
     assert.equal(sync.topic(topic.id).tg_name, "My title");
-    await sync.daemon("thread/name/updated", {
-      threadId: topic.thread_id,
-      threadName: "Later",
+    await sync.daemon({
+      method: "thread/name/updated",
+      params: {
+        threadId: topic.thread_id,
+        threadName: "Later",
+      },
     });
     assert.equal(sync.topic(topic.id).tg_name, "Later");
   } finally {
@@ -102,7 +108,7 @@ test("S16_busy_input_steers_and_ended_steer_falls_back_to_start", async () => {
     for (const id of [1, 2, 3]) {
       if (id === 3)
         h.setHandler((method) => {
-          if (method === "turn/steer") throw Error("no active turn");
+          if (method === "turn/steer") throw Error("no active turn to steer");
         });
       const update = { update_id: id, message: message(id, `hello ${id}`) };
       h.store.journal([update]);
@@ -134,9 +140,12 @@ test("S1_general_opener_forward_delete_and_provisional_name_not_pushed", async (
     );
     const topic = h.store.get<{ thread_id: string }>("SELECT * FROM topics");
     assert.ok(topic);
-    await sync.daemon("thread/name/updated", {
-      threadId: topic.thread_id,
-      threadName: "Named by Codex",
+    await sync.daemon({
+      method: "thread/name/updated",
+      params: {
+        threadId: topic.thread_id,
+        threadName: "Named by Codex",
+      },
     });
     assert.equal(h.botCalls.at(-1)?.method, "editForumTopic");
   } finally {
@@ -207,9 +216,45 @@ test("S18_uncertain_input_resolves_by_client_id_and_never_retries_absent_history
         items: [{ type: "userMessage", clientId: row.client_user_message_id }],
       },
     ];
+    h.store.run(
+      "DELETE FROM sends WHERE owner_kind='notice' AND owner_id='uncertain:1'",
+    );
     await input.recoverUncertain();
     assert.equal(h.store.get("SELECT state FROM inputs")?.state, "sent");
   } finally {
     await h.close();
+  }
+});
+test("review2_oversized_document_and_transcription_fail_once_without_turn", async () => {
+  for (const voice of [false, true]) {
+    const h = await harness();
+    try {
+      const sync = new Sync(h.store, h.client, h.sender, h.config);
+      const input = new Inputs(h.store, h.client, h.sender, sync, h.config);
+      input.transcribe = async () => {
+        throw Error("Transcription failed");
+      };
+      if (voice) h.api.download = async () => new Uint8Array([1]);
+      const update = {
+        update_id: 1,
+        message: {
+          ...message(1),
+          ...(voice
+            ? { voice: { file_id: "a" } }
+            : { document: { file_id: "large", file_size: 21000000 } }),
+        },
+      };
+      h.store.journal([update]);
+      await input.accept(update);
+      await input.accept(update);
+      assert.equal(h.store.get("SELECT state FROM inputs")?.state, "failed");
+      assert.equal(h.calls.filter((c) => c.method === "turn/start").length, 0);
+      assert.equal(
+        h.botCalls.filter((c) => c.method === "sendMessage").length,
+        1,
+      );
+    } finally {
+      await h.close();
+    }
   }
 });

@@ -21,6 +21,7 @@ const modes = [
   "naming",
   "settings",
   "filters",
+  "errors",
 ];
 if (
   !modes.includes(mode) ||
@@ -210,7 +211,73 @@ try {
     );
     const id = start.thread.id;
     report.threadId = id;
-    if (mode === "lifecycle") {
+    if (mode === "errors") {
+      const capture = async (method, params) => {
+        try {
+          return { result: await a.call(method, params) };
+        } catch (error) {
+          return { code: error.code, message: error.message };
+        }
+      };
+      const unknown = randomUUID();
+      report.unknownRead = await capture("thread/read", {
+        threadId: unknown,
+        includeTurns: false,
+      });
+      report.unknownFullRead = await capture("thread/read", {
+        threadId: unknown,
+        includeTurns: true,
+      });
+      const started = await a.call("turn/start", {
+        threadId: id,
+        input: text(
+          "Protocol probe: run exactly one harmless shell command sleep 5, then reply OK. Do not use skills or subagents.",
+        ),
+      });
+      await waitFor(() =>
+        a
+          .eventsFor(id)
+          .some(
+            (event) =>
+              event.method === "thread/status/changed" &&
+              event.params.status.type === "active",
+          ),
+      );
+      report.wrongExpected = await capture("turn/steer", {
+        threadId: id,
+        expectedTurnId: randomUUID(),
+        input: text("Do not execute; protocol precondition probe"),
+        clientUserMessageId: randomUUID(),
+      });
+      report.interrupt = await capture("turn/interrupt", {
+        threadId: id,
+        turnId: started.turn.id,
+      });
+      await waitFor(() =>
+        a.eventsFor(id).some((event) => event.method === "turn/completed"),
+      );
+      report.endedSteer = await capture("turn/steer", {
+        threadId: id,
+        expectedTurnId: started.turn.id,
+        input: text("Do not execute; no active turn probe"),
+        clientUserMessageId: randomUUID(),
+      });
+      await archive(a, id);
+      const archivedRead = await capture("thread/read", {
+        threadId: id,
+        includeTurns: false,
+      });
+      report.archivedRead = archivedRead.result
+        ? { exists: true }
+        : archivedRead;
+      const archivedFullRead = await capture("thread/read", {
+        threadId: id,
+        includeTurns: true,
+      });
+      report.archivedFullRead = archivedFullRead.result
+        ? { exists: true }
+        : archivedFullRead;
+    } else if (mode === "lifecycle") {
       report.emptyThreadListed = (await list(b, false)).data.some(
         (thread) => thread.id === id,
       );

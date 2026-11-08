@@ -143,12 +143,10 @@ rather than being treated as guarantees:
 
 Method: Node 24 `ws` clients A/B/C connect directly with `createConnection` using
 `net.connect` on the Unix socket, initialize with experimental API enabled, then
-record notifications independently. Scripts and raw evidence from this run are
-`/tmp/ctc-probe/probe.mjs`, `turns.mjs`, `approval.mjs`, and their
-`scope-{result,events}.json`, `turn-{result,events}.json`, and
-`approval-{result,events}.json` files. The probe threads were named `ctc-probe-*`
-and archived afterward. No Telegram calls or daemon configuration changes were
-made. These scratch artifacts are local evidence, not required runtime inputs.
+record notifications independently. Reproduce with `node scripts/probes/daemon.mjs
+lifecycle`, `input`, or `approval`. The committed script prints redacted summaries,
+creates only `ctc-probe-*` threads, and archives them in cleanup. No Telegram
+calls or daemon configuration changes are made.
 
 - `initialize` returned `userAgent` (containing `Codex Desktop/0.164.0`),
   `codexHome`, `platformFamily: "unix"`, and `platformOs: "linux"`. It returned no
@@ -203,8 +201,8 @@ made. These scratch artifacts are local evidence, not required runtime inputs.
   24 seconds later. Explicit naming does not suppress automatic naming in this
   running daemon/app environment. This is a deployment observation; the probe
   cannot identify which connected component requested the automatic title.
-  Evidence: `/tmp/ctc-probe/naming.mjs`, `naming-result.json`, `final.mjs`,
-  `final-result.json`, and corresponding event files.
+  Reproduce: `node scripts/probes/daemon.mjs naming`.
+
 - §15.5 list filters: the same scan with all source kinds but omitted
   `modelProviders` returned 284 openai-provider threads; explicit
   `modelProviders:[]` returned 340, including 56 opencodex-provider threads.
@@ -218,13 +216,13 @@ made. These scratch artifacts are local evidence, not required runtime inputs.
   unarchived it, restored its `ctc-probe-*` name, and archived again successfully.
   Pending rename logic must not discard an archive intent or assume an archived
   thread can be renamed directly. Evidence: `final-result.json` and
-  `/tmp/ctc-probe/cleanup.mjs`.
+  `node scripts/probes/daemon.mjs lifecycle`.
 - §15.5 follow-up: after the first automatic rename, reapplying the original
   user-selected name once succeeded and stayed unchanged for 35 seconds; only
   the expected initial/manual, automatic, and corrective name events occurred.
   This supports a one-time corrective rename, not an indefinite name-enforcement
-  loop. Evidence: `/tmp/ctc-probe/rename.mjs`, `rename-result.json`,
-  `rename-events.json`.
+  loop. Reproduce: `node scripts/probes/daemon.mjs naming`.
+
 - §15.5 archived-resume follow-up: `thread/resume` on the archived probe returned
   `-32600`, `session <id> is archived. Run codex unarchive <id> to unarchive it
   first.` It stayed in the archived list and out of the active list. A subsequent
@@ -254,7 +252,7 @@ made. These scratch artifacts are local evidence, not required runtime inputs.
   original high effort succeeded. The input field is **effort**, not
   reasoningEffort (unknown fields are ignored). Existing-model updates also
   succeeded. Method is absent from generated `ClientRequest`; use a narrow
-  adapter. Evidence: `/tmp/ctc-probe/settings.mjs`, `settings-result.json`.
+  adapter. Reproduce: `node scripts/probes/daemon.mjs settings`.
 - §15.8: the installed `/home/codex/.codex/skills/.system/imagegen/SKILL.md`
   lines 36 and 109 explicitly specify `$CODEX_HOME/generated_images/...`.
   `strings /opt/codex/current/bin/codex` includes the same default-path text and
@@ -268,3 +266,18 @@ The §15.4 real-group rate-limit soak, §15.5 bot-owned forum service-message ec
 and §15.8 iOS/Android/desktop command-tap checks are pending live verification.
 No Telegram credentials were provided to this probe and no real Bot API call was
 made; fake budgets are conservative test assumptions, not measured thresholds.
+
+## Exact error-shape probes (2026-11-08, 0.164.0)
+
+Reproduce: `node scripts/probes/daemon.mjs errors`. Two initialized connections,
+only a named probe thread, wait for active status, submit a wrong turn-ID
+precondition, interrupt, then steer after completion; archive in cleanup.
+
+- Unknown UUID `thread/read`, both includeTurns false and true: code -32600,
+  `thread not loaded: <requested UUID>`. An existing archived probe successfully
+  returned metadata in both modes. Existence checks match the code and exact
+  requested-ID message, never a broad error substring.
+- Steer after completion: code -32600, `no active turn to steer`.
+- Wrong precondition while active: code -32600,
+  `expected active turn id `<requested>` but found `<active>``.
+  The returned active ID is used for another steer, never a new turn.

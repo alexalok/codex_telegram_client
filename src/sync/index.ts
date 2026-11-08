@@ -1,11 +1,16 @@
 import { rm } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { CodexClient, RpcError } from "../codex/client.js";
+import { CodexClient } from "../codex/client.js";
+import type { ServerNotification } from "../codex/generated/ServerNotification.js";
 import type { Thread } from "../codex/generated/v2/Thread.js";
 import type { ThreadListResponse } from "../codex/generated/v2/ThreadListResponse.js";
-import type { ThreadSourceKind } from "../codex/generated/v2/ThreadSourceKind.js";
+import { absent, sourceKinds } from "../codex/protocol.js";
+
+export { sourceKinds } from "../codex/protocol.js";
+
 import type { Config } from "../config/index.js";
 import { KeyedWorkers, type Store } from "../store/index.js";
+import { BotError } from "../telegram/api.js";
 import type { Sender } from "../telegram/sender.js";
 import type { Message } from "../telegram/types.js";
 export interface Topic {
@@ -40,21 +45,11 @@ export interface Topic {
   updated_at: number;
   user_name_reapplied: number;
 }
-export const sourceKinds: ThreadSourceKind[] = [
-  "cli",
-  "vscode",
-  "exec",
-  "appServer",
-  "unknown",
-  "subAgent",
-  "subAgentReview",
-  "subAgentCompact",
-  "subAgentThreadSpawn",
-  "subAgentOther",
-];
 export class Sync {
   readonly locks = new KeyedWorkers();
+  readonly activeTurns = new Map<string, string>();
   private ticks = 0;
+  private forceComplete = false;
   private creating = 0;
   private startedBuffer: Thread[] = [];
   onResume: (topic: Topic) => Promise<void> = async () => {};
@@ -158,7 +153,16 @@ export class Sync {
   }
   async resume(row: Topic): Promise<void> {
     if (!row.thread_id || row.codex_archived || row.orphaned) return;
-    await this.codex.resume(row.thread_id);
+    const resumed = await this.codex.resume(row.thread_id);
+    if (resumed.thread.status.type === "active") {
+      const page = await this.codex.call("thread/turns/list", {
+        threadId: row.thread_id,
+        itemsView: "summary",
+        limit: 1,
+      });
+      const running = page.data.find((t) => t.status === "inProgress");
+      if (running) this.activeTurns.set(row.thread_id, running.id);
+    } else this.activeTurns.delete(row.thread_id);
     await this.onResume(this.topic(row.id));
   }
   async mapThread(thread: Thread, forced = false): Promise<Topic | undefined> {
@@ -192,8 +196,8 @@ export class Sync {
         return;
       const turns = await this.codex.call("thread/turns/list", {
         threadId: thread.id,
-        limit: 100,
-        itemsView: "full",
+        limit: 1,
+        itemsView: "summary",
       });
       const latest = Math.max(
         0,
@@ -311,11 +315,23 @@ export class Sync {
             row.desired_archived ? "thread/archive" : "thread/unarchive",
             { threadId },
           );
-      } else if (!row.orphaned && row.message_thread_id !== null)
-        await this.sender.action(
-          row.desired_archived ? "closeForumTopic" : "reopenForumTopic",
-          { message_thread_id: row.message_thread_id },
-        );
+      } else if (
+        (!row.orphaned || row.orphan_cause === "thread absent") &&
+        row.message_thread_id !== null
+      ) {
+        try {
+          await this.sender.action(
+            row.desired_archived ? "closeForumTopic" : "reopenForumTopic",
+            { message_thread_id: row.message_thread_id },
+          );
+        } catch (error) {
+          if (
+            !(error instanceof BotError) ||
+            (!error.topicMissing && !error.notModified)
+          )
+            throw error;
+        }
+      }
       this.store.run(
         "UPDATE topics SET tg_closed=?,codex_archived=?,desired_archived_applied_at=? WHERE id=?",
         row.desired_archived,
@@ -360,7 +376,41 @@ export class Sync {
         await this.applyIntents(row.id);
     });
   }
-  async daemon(method: string, params: Record<string, unknown>): Promise<void> {
+  async daemon(notification: ServerNotification): Promise<void> {
+    if (notification.method === "turn/started") {
+      this.activeTurns.set(
+        notification.params.threadId,
+        notification.params.turn.id,
+      );
+      return;
+    }
+    if (notification.method === "turn/completed") {
+      if (
+        this.activeTurns.get(notification.params.threadId) ===
+        notification.params.turn.id
+      )
+        this.activeTurns.delete(notification.params.threadId);
+      return;
+    }
+    if (
+      notification.method === "thread/status/changed" &&
+      notification.params.status.type !== "active"
+    )
+      this.activeTurns.delete(notification.params.threadId);
+    if (notification.method === "thread/started")
+      return this.lifecycle(notification.method, notification.params);
+    if (
+      notification.method === "thread/archived" ||
+      notification.method === "thread/unarchived" ||
+      notification.method === "thread/deleted" ||
+      notification.method === "thread/name/updated"
+    )
+      return this.lifecycle(notification.method, notification.params);
+  }
+  private async lifecycle(
+    method: string,
+    params: { thread?: Thread; threadId?: string; threadName?: string },
+  ): Promise<void> {
     if (method === "thread/started") {
       const thread = params.thread as Thread;
       if (this.creating) {
@@ -388,7 +438,13 @@ export class Sync {
     await this.locks.run(id, async () => {
       row = this.topic(id);
       if (method === "thread/name/updated") {
-        const name = String(params.threadName ?? params.name ?? "");
+        if (
+          row.desired_name_from === "telegram" &&
+          row.desired_name_applied_at === null &&
+          row.desired_name !== null
+        )
+          return;
+        const name = String(params.threadName ?? "");
         if (!name || name === row.tg_name) return;
         if (row.name_source === "user" && !row.user_name_reapplied) {
           this.store.run(
@@ -432,16 +488,19 @@ export class Sync {
   ): Promise<void> {
     const row = this.topic(id);
     if (row.orphaned) return;
-    if (cause === "thread absent" && row.message_thread_id !== null)
-      await this.sender.action("closeForumTopic", {
-        message_thread_id: row.message_thread_id,
-      });
     this.store.transaction(() => {
+      if (cause === "thread absent") {
+        this.store.run(
+          "UPDATE topics SET desired_name=NULL,desired_name_from=NULL,desired_name_applied_at=NULL,desired_archived=NULL,desired_archived_from=NULL WHERE id=?",
+          id,
+        );
+        this.archiveIntent(id, true, "codex");
+      }
       this.store.run(
         "UPDATE topics SET former_thread_id=thread_id,thread_id=NULL,orphaned=1,orphan_cause=?,orphaned_at=?,tg_closed=? WHERE id=?",
         cause,
         Date.now(),
-        cause === "thread absent" ? 1 : row.tg_closed,
+        row.tg_closed,
         id,
       );
       if (
@@ -451,8 +510,7 @@ export class Sync {
         this.archiveIntent(id, true, "telegram");
     });
     if (row.thread_id) this.codex.subscribed.delete(row.thread_id);
-    if (cause === "topic deleted" && this.config.sync.archive_on_topic_deleted)
-      await this.applyIntents(id);
+    await this.safe(`orphan:${id}`, () => this.applyIntents(id));
   }
   async deleteThread(threadId: string): Promise<void> {
     const rows = this.store.all<Topic>(
@@ -462,9 +520,11 @@ export class Sync {
     );
     for (const row of rows) {
       if (!row.orphaned && row.message_thread_id !== null)
-        await this.sender.action("deleteForumTopic", {
-          message_thread_id: row.message_thread_id,
-        });
+        await this.safe(`delete:${row.id}`, () =>
+          this.sender.action("deleteForumTopic", {
+            message_thread_id: row.message_thread_id,
+          }),
+        );
       await rm(join(this.config.state.dir, "topics", String(row.id)), {
         recursive: true,
         force: true,
@@ -506,154 +566,187 @@ export class Sync {
   }
   async reconcile(complete = false): Promise<void> {
     return this.locks.run("reconcile", async () => {
+      const nextTick = this.ticks + 1;
       complete =
-        complete || ++this.ticks % this.config.sync.full_scan_every_ticks === 0;
-      await this.finishCreations();
-      for (const row of this.store.all<Topic>(
-        "SELECT * FROM topics WHERE desired_name_applied_at IS NULL OR desired_archived_applied_at IS NULL",
-      ))
-        await this.locks.run(row.id, () => this.applyIntents(row.id));
-      if (!this.store.getState("discovery_cutoff")) {
-        const value = this.config.sync.backfill;
-        const units = { d: 86400000, h: 3600000, m: 60000 };
-        const cutoff =
-          value === "all"
-            ? 0
-            : value === "none"
-              ? Date.now()
-              : Date.now() -
-                Number.parseInt(value, 10) *
-                  (units[value.at(-1) as keyof typeof units] ?? 0);
-        this.store.setState("discovery_cutoff", cutoff);
-      }
-      const cutoff = Number(this.store.getState("discovery_cutoff"));
-      const previous = Number(this.store.getState("last_reconcile_at") ?? 0);
-      const seen = new Map<string, { thread: Thread; archived: boolean }>();
-      // Stage every page before mutating state: one failed page invalidates absence evidence.
-      for (const archived of [false, true]) {
-        let cursor: string | null = null;
-        do {
-          const result: ThreadListResponse = await this.codex.call(
-            "thread/list",
-            {
-              archived,
-              modelProviders: [],
-              sourceKinds,
-              sortKey: "recency_at",
-              sortDirection: "desc",
-              limit: 100,
-              cursor,
-            },
-          );
-          for (const thread of result.data)
-            seen.set(thread.id, { thread, archived });
-          cursor = result.nextCursor;
-          const boundary = archived
-            ? previous - this.config.sync.reconcile_interval_s * 1000
-            : cutoff;
-          if (
-            !complete &&
-            result.data.every(
-              (t) => (t.recencyAt ?? t.createdAt) * 1000 < boundary,
-            )
-          )
-            break;
-        } while (cursor);
-      }
-      for (const { thread, archived } of seen.values()) {
-        let row = this.byThread(thread.id);
-        if (!row && !archived) {
-          const tombstone = this.store.get<Topic>(
-            "SELECT * FROM topics WHERE former_thread_id=? ORDER BY orphaned_at DESC LIMIT 1",
-            thread.id,
-          );
-          if (
-            tombstone
-              ? (thread.recencyAt ?? thread.createdAt) * 1000 >
-                (tombstone.orphaned_at ?? 0)
-              : (thread.recencyAt ?? thread.createdAt) * 1000 >= cutoff
-          )
-            row = await this.mapThread(thread);
-        }
-        if (!row || row.orphaned) continue;
-        this.store.run(
-          "UPDATE topics SET existence_check_pending=0,missing_ticks=0,codex_archived=? WHERE id=?",
-          Number(archived),
-          row.id,
-        );
-        if (Boolean(row.tg_closed) !== archived)
-          await this.daemon(
-            archived ? "thread/archived" : "thread/unarchived",
-            { threadId: thread.id },
-          );
-        if (thread.name && thread.name !== row.tg_name)
-          await this.daemon("thread/name/updated", {
-            threadId: thread.id,
-            threadName: thread.name,
-          });
-        await this.locks.run(row.id, () => this.applyIntents(row.id));
-      }
-      if (complete)
+        complete ||
+        this.forceComplete ||
+        nextTick % this.config.sync.full_scan_every_ticks === 0;
+      try {
+        await this.safe("creation recovery", () => this.finishCreations());
         for (const row of this.store.all<Topic>(
-          "SELECT * FROM topics WHERE orphaned=0 AND thread_id IS NOT NULL",
+          "SELECT * FROM topics WHERE (desired_name IS NOT NULL AND desired_name_applied_at IS NULL) OR (desired_archived IS NOT NULL AND desired_archived_applied_at IS NULL)",
         ))
-          if (!seen.has(row.thread_id ?? ""))
+          await this.safe(`intent:${row.id}`, () =>
+            this.locks.run(row.id, () => this.applyIntents(row.id)),
+          );
+        if (!this.store.getState("discovery_cutoff")) {
+          const value = this.config.sync.backfill;
+          const units = { d: 86400000, h: 3600000, m: 60000 };
+          const cutoff =
+            value === "all"
+              ? 0
+              : value === "none"
+                ? Date.now()
+                : Date.now() -
+                  Number.parseInt(value, 10) *
+                    (units[value.at(-1) as keyof typeof units] ?? 0);
+          this.store.setState("discovery_cutoff", cutoff);
+        }
+        const cutoff = Number(this.store.getState("discovery_cutoff"));
+        const previous = Number(this.store.getState("last_reconcile_at") ?? 0);
+        const seen = new Map<string, { thread: Thread; archived: boolean }>();
+        // Stage every page before mutating state: one failed page invalidates absence evidence.
+        for (const archived of [false, true]) {
+          let cursor: string | null = null;
+          do {
+            const result: ThreadListResponse = await this.codex.call(
+              "thread/list",
+              {
+                archived,
+                modelProviders: [],
+                sourceKinds,
+                sortKey: "recency_at",
+                sortDirection: "desc",
+                limit: 100,
+                cursor,
+              },
+            );
+            for (const thread of result.data)
+              seen.set(thread.id, { thread, archived });
+            cursor = result.nextCursor;
+            const boundary = archived
+              ? previous - this.config.sync.reconcile_interval_s * 1000
+              : cutoff;
+            if (
+              !complete &&
+              result.data.every(
+                (t) => (t.recencyAt ?? t.createdAt) * 1000 < boundary,
+              )
+            )
+              break;
+          } while (cursor);
+        }
+        for (const { thread, archived } of seen.values()) {
+          try {
+            let row = this.byThread(thread.id);
+            if (!row && !archived) {
+              const tombstone = this.store.get<Topic>(
+                "SELECT * FROM topics WHERE former_thread_id=? ORDER BY orphaned_at DESC LIMIT 1",
+                thread.id,
+              );
+              if (
+                tombstone
+                  ? (thread.recencyAt ?? thread.createdAt) * 1000 >
+                    (tombstone.orphaned_at ?? 0)
+                  : (thread.recencyAt ?? thread.createdAt) * 1000 >= cutoff
+              )
+                row = await this.mapThread(thread);
+            }
+            if (!row || row.orphaned) continue;
             this.store.run(
-              "UPDATE topics SET existence_check_pending=1,existence_check_flagged_at=COALESCE(existence_check_flagged_at,?) WHERE id=?",
-              Date.now(),
+              "UPDATE topics SET existence_check_pending=0,missing_ticks=0,codex_archived=? WHERE id=?",
+              Number(archived),
               row.id,
             );
-      const missing = this.store.all<Topic>(
-        "SELECT * FROM topics WHERE orphaned=0 AND (existence_check_pending=1 OR missing_ticks>=1) ORDER BY missing_ticks,existence_check_flagged_at,id LIMIT ?",
-        this.config.sync.read_batch,
-      );
-      for (const row of missing)
-        await this.locks.run(row.id, async () => {
-          try {
-            await this.codex.call("thread/read", {
-              threadId: row.thread_id ?? "",
-              includeTurns: false,
-            });
-            this.store.run(
-              "UPDATE topics SET existence_check_pending=0,missing_ticks=0,existence_check_flagged_at=NULL WHERE id=?",
-              row.id,
+            if (Boolean(row.tg_closed) !== archived)
+              await this.lifecycle(
+                archived ? "thread/archived" : "thread/unarchived",
+                { threadId: thread.id },
+              );
+            if (thread.name && thread.name !== row.tg_name)
+              await this.lifecycle("thread/name/updated", {
+                threadId: thread.id,
+                threadName: thread.name,
+              });
+            await this.safe(`intent:${row.id}`, () =>
+              this.locks.run(row.id, () => this.applyIntents(row.id)),
             );
           } catch (error) {
-            if (
-              error instanceof RpcError &&
-              /not found|no rollout|does not exist/i.test(error.message)
-            ) {
+            console.error("Topic reconcile failed", thread.id, String(error));
+          }
+        }
+        if (complete)
+          for (const row of this.store.all<Topic>(
+            "SELECT * FROM topics WHERE orphaned=0 AND thread_id IS NOT NULL",
+          ))
+            if (!seen.has(row.thread_id ?? ""))
               this.store.run(
-                "UPDATE topics SET existence_check_pending=0,missing_ticks=missing_ticks+1 WHERE id=?",
+                "UPDATE topics SET existence_check_pending=1,existence_check_flagged_at=COALESCE(existence_check_flagged_at,?) WHERE id=?",
+                Date.now(),
                 row.id,
               );
-              if (row.missing_ticks + 1 >= 2)
-                await this.orphan(row.id, "thread absent");
-            } else
-              console.error("Existence check failed", row.thread_id, error);
-          }
-        });
-      const loaded = await this.codex.call("thread/loaded/list", {});
-      for (const threadId of loaded.data) {
-        const row = this.byThread(threadId);
-        if (
-          !row ||
-          row.orphaned ||
-          row.codex_archived ||
-          this.codex.subscribed.has(threadId)
-        )
-          continue;
-        if (this.codex.unsubscribedIdleAt.has(threadId)) {
-          const current = await this.codex.call("thread/read", {
-            threadId,
-            includeTurns: false,
-          });
-          if (current.thread.status.type !== "active") continue;
-        }
-        await this.locks.run(row.id, () => this.resume(row));
+        const missing = this.store.all<Topic>(
+          "SELECT * FROM topics WHERE orphaned=0 AND (existence_check_pending=1 OR missing_ticks>=1) ORDER BY missing_ticks,existence_check_flagged_at,id LIMIT ?",
+          this.config.sync.read_batch,
+        );
+        for (const row of missing)
+          await this.safe(`existence:${row.id}`, () =>
+            this.locks.run(row.id, async () => {
+              try {
+                await this.codex.call("thread/read", {
+                  threadId: row.thread_id ?? "",
+                  includeTurns: false,
+                });
+                this.store.run(
+                  "UPDATE topics SET existence_check_pending=0,missing_ticks=0,existence_check_flagged_at=NULL WHERE id=?",
+                  row.id,
+                );
+              } catch (error) {
+                if (absent(error, row.thread_id ?? "")) {
+                  this.store.run(
+                    "UPDATE topics SET existence_check_pending=0,missing_ticks=missing_ticks+1 WHERE id=?",
+                    row.id,
+                  );
+                  if (row.missing_ticks + 1 >= 2)
+                    await this.orphan(row.id, "thread absent");
+                } else
+                  console.error("Existence check failed", row.thread_id, error);
+              }
+            }),
+          );
+        this.ticks = nextTick;
+        this.forceComplete = false;
+        this.store.setState("last_reconcile_at", Date.now());
+        if (complete) this.store.setState("last_full_scan_tick", this.ticks);
+      } catch (error) {
+        this.forceComplete = true;
+        throw error;
+      } finally {
+        await this.safe("loaded reconciliation", () => this.loaded());
       }
-      this.store.setState("last_reconcile_at", Date.now());
-      if (complete) this.store.setState("last_full_scan_tick", this.ticks);
     });
+  }
+  private async safe(
+    label: string,
+    work: () => Promise<unknown>,
+  ): Promise<void> {
+    try {
+      await work();
+    } catch (error) {
+      console.error(label, String(error));
+    }
+  }
+  private async loaded(): Promise<void> {
+    const loaded = await this.codex.call("thread/loaded/list", {});
+    for (const threadId of loaded.data) {
+      const row = this.byThread(threadId);
+      if (
+        !row ||
+        row.orphaned ||
+        row.codex_archived ||
+        this.codex.subscribed.has(threadId)
+      )
+        continue;
+      if (this.codex.unsubscribedIdleAt.has(threadId)) {
+        const current = await this.codex.call("thread/read", {
+          threadId,
+          includeTurns: false,
+        });
+        if (current.thread.status.type !== "active") continue;
+      }
+      await this.safe(`resume:${row.id}`, () =>
+        this.locks.run(row.id, () => this.resume(row)),
+      );
+    }
   }
 }

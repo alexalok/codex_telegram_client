@@ -92,9 +92,8 @@ assumption fails, this document is updated first.
 8. `thread/list` is backed by the rollout store, so CLI-created threads appear.
    Verified: empty started threads are readable but absent from the non-archived
    list. App-server threads are auto-named; a pre-turn explicit name does not
-   suppress the automatic name. Reapply a user name once per §6.4. Verified: explicit
-   naming does not suppress automatic naming; one corrective rename after the
-   automatic title remained stable in the live probe.
+   suppress the automatic name. Reapply a user name once per §6.4; that correction
+   remained stable in the live probe.
 9. OpenCodex (`http://127.0.0.1:10101/v1`) serves `POST /v1/audio/transcriptions`
    (multipart, ≤ 25,000,000 bytes, model `gpt-4o-transcribe` on the subscription).
 10. `codex app-server generate-ts` emits TypeScript for the protocol.
@@ -104,8 +103,9 @@ assumption fails, this document is updated first.
     a provider-set phase is known at start. _Verify (§15.7):_ which phases the
     default models emit in practice, whether `null` and phased items mix within a
     turn, and how the app renders `partial_answer`.
-12. _Verify (§15.8):_ the directory where Codex stores generated images
-    (expected under `$CODEX_HOME`), since §9.6 exempts it from the deny list.
+12. The installed build documents `$CODEX_HOME/generated_images` as its image
+    output directory; §9.6 exempts it. A real generated image was not produced
+    solely for the directory check; see protocol-notes for the inspected sources.
 
 Telegram Bot API constraints (reference and FAQ): about 20 messages per minute
 per group shared by all topics, `retry_after` on 429; 4096 characters of visible

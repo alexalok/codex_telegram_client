@@ -18,6 +18,7 @@ export class SendQueue {
   private running = false;
   private pausedUntil = 0;
   private next: Record<Bucket, number> = { sends: 0, edits: 0, presence: 0 };
+  private wake: (() => void) | undefined;
   private applied = new Map<string, number>();
   constructor(
     readonly budgets: Record<Bucket, number>,
@@ -42,6 +43,7 @@ export class SendQueue {
           return false;
         });
       }
+      this.wake?.();
       this.jobs.push({
         job,
         resolve: resolve as (value: unknown) => void,
@@ -57,16 +59,29 @@ export class SendQueue {
     try {
       while (this.jobs.length) {
         this.jobs.sort((a, b) => a.job.lane - b.job.lane);
-        const first = this.jobs[0];
-        if (!first) break;
-        const wait =
-          Math.max(this.pausedUntil, this.next[first.job.bucket]) -
-          this.clock.now();
-        if (wait > 0) {
-          await this.clock.sleep(wait);
+        const now = this.clock.now();
+        const ready =
+          this.pausedUntil > now
+            ? -1
+            : this.jobs.findIndex(
+                (entry) => this.next[entry.job.bucket] <= now,
+              );
+        if (ready < 0) {
+          const wait =
+            Math.max(
+              this.pausedUntil,
+              Math.min(
+                ...this.jobs.map((entry) => this.next[entry.job.bucket]),
+              ),
+            ) - now;
+          const awakened = new Promise<void>((resolve) => {
+            this.wake = resolve;
+          });
+          await Promise.race([this.clock.sleep(Math.max(1, wait)), awakened]);
+          this.wake = undefined;
           continue;
         }
-        const entry = this.jobs.shift();
+        const entry = this.jobs.splice(ready, 1)[0];
         if (!entry) continue;
         const { job } = entry;
         if (
@@ -83,6 +98,11 @@ export class SendQueue {
           const result = await job.run();
           if (job.key && job.revision !== undefined)
             this.applied.set(job.key, job.revision);
+          if (this.applied.size > 10000) {
+            const oldest = this.applied.keys().next().value;
+            if (oldest && !this.jobs.some((entry) => entry.job.key === oldest))
+              this.applied.delete(oldest);
+          }
           entry.resolve(result);
         } catch (error) {
           if (error instanceof BotError && error.code === 429) {
