@@ -143,8 +143,10 @@ from confirmed state (§6.2).
 ## 5. Daemon connection
 
 5.1 Discovery. `codex.socket` defaults to
-`$CODEX_HOME/app-server-control/app-server-control.sock`. `codex.transport = "proxy"`
-spawns `codex app-server proxy` and runs the WebSocket handshake over its stdio.
+`$CODEX_HOME/app-server-control/app-server-control.sock`. The client always connects
+to that socket directly; it runs on the daemon's host by design. Remote
+operation through `codex app-server proxy` (the desktop app's SSH relay) is out of
+scope.
 
 5.2 Handshake. `initialize` with `clientInfo = { name: "codex_telegram_client", title: "Telegram", version }`,
 `capabilities.experimentalApi = true`, then `initialized`. If the response carries a
@@ -779,7 +781,6 @@ waiting = ""
 
 [codex]
 socket = ""                         # default: $CODEX_HOME/app-server-control/app-server-control.sock
-transport = "socket"                # socket | proxy
 default_cwd = ""                    # default: $HOME
 unsubscribe_idle_hours = 0          # 0 = keep subscriptions; see §5.5
 
