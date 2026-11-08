@@ -8,4 +8,3 @@ the same as typing in the Codex app's input field.
 Status: specification stage. See [docs/technical-task.md](docs/technical-task.md)
 for the technical task and [docs/protocol-notes.md](docs/protocol-notes.md) for the
 verified daemon protocol facts the design relies on.
-

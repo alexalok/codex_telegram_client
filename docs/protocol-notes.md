@@ -117,35 +117,27 @@ identifier `gpt-4o-transcribe`. The Realtime transcription WebSocket
   `sortDirection`, `archived`, `cwd`, `limit`, `cursor`.
 - `SkillsListParams = { cwds?: string[], forceReload?: boolean }`.
 
-## Unverified assumptions, by work item
+## Remaining verification limits, by work item
 
-Each item is confirmed by the §15 work item named, before code that depends on it
-is written; a failed assumption updates the technical task first.
+Observed facts and methods are recorded below; these items remain unverified
+rather than being treated as guarantees:
 
-- §15.5: whether a thread created by `thread/start` with no turn appears in `thread/list`.
-- §15.5: whether the daemon auto-names app-server threads (emits
-  `thread/name/updated`) and whether an explicit `thread/name/set` suppresses that.
-- §15.5: whether archive, unarchive and rename advance `recencyAt` (sets the
-  default for `sync.full_scan_every_ticks`).
-- §15.5: what `thread/list` returns when `modelProviders` / `sourceKinds` are omitted
-  (the generated doc says an empty `modelProviders` means all providers and omitted
-  `sourceKinds` means "interactive sources"; the client passes both explicitly).
-- §15.5: whether a bot receives its own `forum_topic_*` service messages.
-- §15.6: whether `clientUserMessageId` from `turn/start` is echoed as `userMessage.clientId`.
-- §15.6: whether the `userMessage` item is recorded in history before the
-  `turn/start` / `turn/steer` / `thread/queue/add` response is sent (gates
-  `turns.retry_uncertain`).
-- §15.6: whether `turn/steer` accepts `clientUserMessageId`.
-- §15.6: whether `thread/queue/list` shows submissions until they start.
-- §15.6: whether the app includes `$skill` in the `text` item alongside the `skill` input.
-- §15.7: which phases the default models emit; whether `null` and phased agent
-  messages mix within one turn; whether an answer can span several trailing
-  `partial_answer` items; how the app presents `partial_answer`.
-- §15.8: the directory where Codex stores generated images.
-- §15.9: whether open server requests are re-issued to a new connection on
-  `thread/resume`.
-- §15.11: `thread/settings/update` is accepted outside a running turn.
-- §15.11: app rendering of `text_elements` spans (not a requirement, informational).
+- §15.2: long-term subscription pinning and resume behavior with an existing goal
+  (the live probes cover idle history and approval state, plus two-second
+  retention after last unsubscribe).
+- §15.5: bot-owned `forum_topic_*` service-message echo (pending live Telegram).
+- §15.6: the app's precise `$skill` text plus skill-item request frame. No skill
+  input was available in the inspected current-day session records; generated
+  `UserInput` establishes support, but not what the desktop UI sends.
+- §15.7: null/phase mixing, multiple trailing partial_answer items, and their
+  desktop UI presentation. The live default-model samples below emitted only
+  commentary/final_answer; absence in a sample is not a protocol guarantee.
+- §15.8: iOS/Android/desktop command-tap behavior (pending live Telegram). The
+  generated-image root is documented by the installed build, as recorded below;
+  no live image was generated solely to test the path.
+- §15.9: pending-request replay for question/permission request kinds (command
+  approval replay was verified).
+- §15.11: app rendering of `text_elements` spans (informational, no UI probe).
 
 ## §15.2 live connection probes (2026-11-08)
 
@@ -204,6 +196,41 @@ made. These scratch artifacts are local evidence, not required runtime inputs.
   unarchive left `recencyAt` unchanged (1794154081 across all operations), even
   though unarchive advanced `updatedAt`. Complete scans are required; the default
   ten-tick cadence must not be relaxed on the assumption of recency advancement.
+- §15.5 naming: an initially unnamed thread stayed unnamed immediately after
+  a completed one-line turn, then received `thread/name/updated` within 30 seconds
+  with an automatic title. A separate thread explicitly named with
+  `thread/name/set` before its first turn was **also automatically renamed** about
+  24 seconds later. Explicit naming does not suppress automatic naming in this
+  running daemon/app environment. This is a deployment observation; the probe
+  cannot identify which connected component requested the automatic title.
+  Evidence: `/tmp/ctc-probe/naming.mjs`, `naming-result.json`, `final.mjs`,
+  `final-result.json`, and corresponding event files.
+- §15.5 list filters: the same scan with all source kinds but omitted
+  `modelProviders` returned 284 openai-provider threads; explicit
+  `modelProviders:[]` returned 340, including 56 opencodex-provider threads.
+  Omitting `sourceKinds` returned only three interactive vscode threads, while
+  passing every generated source kind included 337 guardian subagent threads.
+  Counts are observations at probe time, not fixed expectations. Both explicit
+  filters are necessary for complete lifecycle reconciliation.
+- §15.5 unarchive and archived rename: `thread/unarchived` reached an initialized
+  client that never subscribed. `thread/name/set` on an archived thread failed
+  with `-32600` and `no rollout found for thread id ...`. The probe's cleanup
+  unarchived it, restored its `ctc-probe-*` name, and archived again successfully.
+  Pending rename logic must not discard an archive intent or assume an archived
+  thread can be renamed directly. Evidence: `final-result.json` and
+  `/tmp/ctc-probe/cleanup.mjs`.
+- §15.5 follow-up: after the first automatic rename, reapplying the original
+  user-selected name once succeeded and stayed unchanged for 35 seconds; only
+  the expected initial/manual, automatic, and corrective name events occurred.
+  This supports a one-time corrective rename, not an indefinite name-enforcement
+  loop. Evidence: `/tmp/ctc-probe/rename.mjs`, `rename-result.json`,
+  `rename-events.json`.
+- §15.5 archived-resume follow-up: `thread/resume` on the archived probe returned
+  `-32600`, `session <id> is archived. Run codex unarchive <id> to unarchive it
+  first.` It stayed in the archived list and out of the active list. A subsequent
+  `thread/name/set` still failed with no rollout found. Resume is **not** an
+  archived-rename workaround; retain the desired name until a genuine unarchive
+  rather than implicitly reopening a user's archived thread. Same rename probe.
 - §15.6: **history-before-response is false**. After `turn/start` returned,
   another client's immediate `thread/turns/list(itemsView:"full")` returned no
   turns. After `turn/steer` returned, the turn existed but its `items` were empty.
@@ -221,9 +248,19 @@ made. These scratch artifacts are local evidence, not required runtime inputs.
   `final_answer` for a one-line reply and `commentary` then `final_answer` for
   the approval probe. No null or partial_answer phases occurred in these samples;
   that does not prove they cannot occur or establish app rendering.
-- §15.11: `thread/settings/update` with the thread's existing model and
-  reasoning effort returned `{}` while the thread was idle. This method is absent
-  from generated `ClientRequest` and requires a verified compatibility adapter.
+- §15.11: `thread/settings/update {threadId, effort:"low"}` returned `{}`
+  while idle and `thread/read` reported `reasoningEffort:"low"`; the emitted
+  `thread/settings/updated` carried `threadSettings.effort:"low"`. Restoring the
+  original high effort succeeded. The input field is **effort**, not
+  reasoningEffort (unknown fields are ignored). Existing-model updates also
+  succeeded. Method is absent from generated `ClientRequest`; use a narrow
+  adapter. Evidence: `/tmp/ctc-probe/settings.mjs`, `settings-result.json`.
+- §15.8: the installed `/home/codex/.codex/skills/.system/imagegen/SKILL.md`
+  lines 36 and 109 explicitly specify `$CODEX_HOME/generated_images/...`.
+  `strings /opt/codex/current/bin/codex` includes the same default-path text and
+  `generated_images` literal. This identifies the installed build's documented
+  root without broadening the exemption to all of `$CODEX_HOME`. No image existed
+  there during the check and no billable image was generated just for this probe.
 
 ### Pending live Telegram verification
 

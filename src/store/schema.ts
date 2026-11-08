@@ -17,4 +17,5 @@ CREATE TABLE server_requests (local_id INTEGER PRIMARY KEY,thread_id TEXT,turn_i
 CREATE TABLE secret_prompts (message_id INTEGER PRIMARY KEY,request_local_id INTEGER NOT NULL,created_at INTEGER NOT NULL);
 CREATE TABLE server_request_answers (request_local_id INTEGER NOT NULL,question_id TEXT NOT NULL,answer TEXT NOT NULL,PRIMARY KEY(request_local_id,question_id));
 `,
+  "ALTER TABLE topics ADD COLUMN user_name_reapplied INTEGER NOT NULL DEFAULT 0;",
 ];

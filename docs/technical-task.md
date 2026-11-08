@@ -92,7 +92,9 @@ assumption fails, this document is updated first.
 8. `thread/list` is backed by the rollout store, so CLI-created threads appear.
    _Verify (§15.5):_ whether a `thread/start`ed thread with no turn is listed, and
    whether the daemon auto-names app-server threads (emits `thread/name/updated`)
-   and whether an explicit `thread/name/set` suppresses that.
+   and whether an explicit `thread/name/set` suppresses that. Verified: explicit
+   naming does not suppress automatic naming; one corrective rename after the
+   automatic title remained stable in the live probe.
 9. OpenCodex (`http://127.0.0.1:10101/v1`) serves `POST /v1/audio/transcriptions`
    (multipart, ≤ 25,000,000 bytes, model `gpt-4o-transcribe` on the subscription).
 10. `codex app-server generate-ts` emits TypeScript for the protocol.
@@ -232,7 +234,9 @@ not disturb each other. Every mirrored change first writes the desired value and
 source, then performs the RPC or Bot API call, then marks it applied. The
 reconcile applies unapplied intents before it compares authoritative state, so a
 failed `thread/name/set` is retried instead of being overwritten by Codex's old
-name. All work on a row runs under an in-process mutex keyed by the row id; the
+name. An archived thread rejects rename and resume: its name intent remains
+unapplied until a real unarchive. Never transiently unarchive to rename. When
+both intents are pending on a non-archived thread, apply rename before archive. All work on a row runs under an in-process mutex keyed by the row id; the
 reconcile takes the same mutexes. `name_source ∈ {user, provisional, codex}` records
 who named the topic; `cwd` records the working directory chosen at creation.
 Per-topic files live in `<state_dir>/topics/<topic_id>/{inbox,outbox}/`, keyed by
@@ -327,7 +331,12 @@ the row id so they exist before the thread does.
   `mapThread`, then normal handling; for a mapped thread → `desired_archived=false`
   from codex, `reopenForumTopic`. Turn notifications are subscription-only, so new activity on an unmapped
   thread is found through discovery, not `turn/started`.
-- `thread/name/updated` → if different from the confirmed Telegram name:
+- `thread/name/updated` for a `name_source=user` row: the first differing daemon
+  name writes a telegram-sourced desired-name intent to reapply the user name;
+  persist `user_name_reapplied=1` before issuing it. Do not edit the Telegram name.
+  If the daemon changes the name again after that correction, accept it as codex
+  below; never loop. A new explicit Telegram rename resets the one-shot marker.
+- Otherwise `thread/name/updated` → if different from the confirmed Telegram name:
   `desired_name` from codex, `editForumTopic`, `name_source=codex`. This is how a
   provisional General title becomes Codex's title (subject to §3.8).
 - `thread/archived` → `desired_archived` from codex, `closeForumTopic`.
@@ -833,7 +842,7 @@ SQLite at `<state_dir>/state.db`, WAL, numbered migrations. Subscription state
 ```
 topics        id INTEGER PK, thread_id TEXT UNIQUE NULL, former_thread_id TEXT NULL,
               message_thread_id INTEGER UNIQUE NULL, create_state TEXT, cwd TEXT,
-              name_source TEXT, tg_name TEXT, tg_closed INTEGER, codex_name TEXT, codex_archived INTEGER,
+              name_source TEXT, user_name_reapplied INTEGER DEFAULT 0, tg_name TEXT, tg_closed INTEGER, codex_name TEXT, codex_archived INTEGER,
               desired_name TEXT NULL, desired_name_from TEXT NULL, desired_name_applied_at INTEGER NULL,
               desired_archived INTEGER NULL, desired_archived_from TEXT NULL, desired_archived_applied_at INTEGER NULL,
               opener_input_id INTEGER NULL, forwarded_message_ids TEXT NULL, opener_deleted INTEGER DEFAULT 0,
@@ -985,7 +994,9 @@ with a budget model calibrated by §15.4; fault injection where stated.
    one topic, the `/new` override still applied.
 8. Rename a topic in Telegram while the daemon is down → after reconnect
    `thread/name/set` is issued and the reconcile does not revert the name. A rename
-   pending while Codex archives the same thread → both applied, neither lost.
+   pending while Codex archives the same thread → archive applied, rename remains
+   pending until a real unarchive, then applies. If both are pending on a
+   non-archived thread, rename applies before archive; neither intent is lost.
 9. Voice note → italic transcript, then the turn runs on that text.
 10. Photo without caption → one `localImage` input, no text item.
 11. PDF with caption → text ends with the attached-file line and a byte-accurate
