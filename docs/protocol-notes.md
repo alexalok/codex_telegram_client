@@ -101,7 +101,6 @@ identifier `gpt-4o-transcribe`. The Realtime transcription WebSocket
 - `codex app-server generate-json-schema --out <dir>` writes matching JSON Schema.
 - Node 24.21 on the host (`node:sqlite` available).
 
-
 ## Generated types relied upon (0.164.0)
 
 - `MessagePhase = "commentary" | "partial_answer" | "final_answer"`; the `agentMessage`
@@ -123,14 +122,6 @@ identifier `gpt-4o-transcribe`. The Realtime transcription WebSocket
 Each item is confirmed by the §15 work item named, before code that depends on it
 is written; a failed assumption updates the technical task first.
 
-- §15.2: delivery scope of `thread/started`, `thread/archived`, `thread/name/updated`,
-  `thread/status/changed` (every connection, or subscribed connections only).
-- §15.2: `thread/resume` on an already loaded thread is side-effect free.
-- §15.2: whether a subscription pins a thread in memory (decides whether
-  `codex.unsubscribe_idle_hours` is ever worth enabling).
-- §15.2: what `initialize` returns (server version, capabilities).
-- §15.2: `serverRequest/resolved` semantics (which side resolved; whether it fires
-  for requests answered by another client).
 - §15.5: whether a thread created by `thread/start` with no turn appears in `thread/list`.
 - §15.5: whether the daemon auto-names app-server threads (emits
   `thread/name/updated`) and whether an explicit `thread/name/set` suppresses that.
@@ -155,3 +146,88 @@ is written; a failed assumption updates the technical task first.
   `thread/resume`.
 - §15.11: `thread/settings/update` is accepted outside a running turn.
 - §15.11: app rendering of `text_elements` spans (not a requirement, informational).
+
+## §15.2 live connection probes (2026-11-08)
+
+Method: Node 24 `ws` clients A/B/C connect directly with `createConnection` using
+`net.connect` on the Unix socket, initialize with experimental API enabled, then
+record notifications independently. Scripts and raw evidence from this run are
+`/tmp/ctc-probe/probe.mjs`, `turns.mjs`, `approval.mjs`, and their
+`scope-{result,events}.json`, `turn-{result,events}.json`, and
+`approval-{result,events}.json` files. The probe threads were named `ctc-probe-*`
+and archived afterward. No Telegram calls or daemon configuration changes were
+made. These scratch artifacts are local evidence, not required runtime inputs.
+
+- `initialize` returned `userAgent` (containing `Codex Desktop/0.164.0`),
+  `codexHome`, `platformFamily: "unix"`, and `platformOs: "linux"`. It returned no
+  dedicated version or capability fields. Compare the installed CLI version
+  rather than treating the user-agent string as a stable version field.
+- `thread/started`, `thread/name/updated`, `thread/status/changed` (including active,
+  idle and notLoaded), and `thread/archived` reached client C even though C never
+  resumed the thread. `turn/started`, `turn/completed`, `item/started`,
+  `item/completed`, and `item/agentMessage/delta` reached subscribed A/B but not C.
+  Thus turn events cannot discover an unknown/unsubscribed thread; global status
+  changes can wake an idle subscription.
+- `thread/resume {threadId, excludeTurns:true}` on an already loaded idle thread
+  preserved its ID, cwd, model, name, recency and complete history. Repeating on a
+  completed thread left the full `thread/turns/list(itemsView:"full")` response
+  unchanged. A `thread/goal/cleared` notification was emitted for a thread with no
+  goal; the probe does not establish behavior for a thread with an existing goal.
+  Resume while waiting on approval kept the same active turn and pending request.
+- `thread/loaded/list` returns `data: string[]` (IDs), **not** objects with runtime
+  status. Obtain current status from `thread/read` or the global status event.
+- Bounded pinning check: after an idle turn completed, A/B/C each called
+  `thread/unsubscribe` and got `{status:"unsubscribed"}`. The thread remained in
+  `thread/loaded/list` after two seconds. Therefore last-unsubscribe does not
+  guarantee immediate eviction. Long-term retention/pinning is **not established**
+  by this short test; keep the configured default of no idle unsubscribe and do
+  not claim it is necessary for memory reclamation.
+- Approval resolution: A started a read-only probe and explicitly requested an
+  approval for harmless `printf CTC_APPROVAL_PROBE` with the per-thread reviewer
+  set to user. The command was declined and never executed. A and B received the
+  same `item/commandExecution/requestApproval` with RPC ID 8. C connected and
+  resumed while it was pending, and received the same request and ID. B answered
+  `{decision:"decline"}`; A, B and C all received
+  `serverRequest/resolved {threadId, requestId:8}`. It means the request is no
+  longer actionable, including when another client answered; it does not identify
+  the resolver or return the chosen decision. This also verifies §15.9 replay for
+  command approval requests. Other request kinds were not replay-tested.
+- Live command approval params included `availableDecisions` (`accept`, an
+  `acceptWithExecpolicyAmendment` object, and `cancel`). The generated optional
+  field should be honored when present, using the response union as the fallback.
+
+### Early results for later work items
+
+- §15.5: an empty thread created and explicitly named was absent from active
+  `thread/list` even with all model providers and source kinds. `thread/read`
+  succeeded. It appeared in the archived list after archive. Rename, archive and
+  unarchive left `recencyAt` unchanged (1794154081 across all operations), even
+  though unarchive advanced `updatedAt`. Complete scans are required; the default
+  ten-tick cadence must not be relaxed on the assumption of recency advancement.
+- §15.6: **history-before-response is false**. After `turn/start` returned,
+  another client's immediate `thread/turns/list(itemsView:"full")` returned no
+  turns. After `turn/steer` returned, the turn existed but its `items` were empty.
+  Later both inputs appeared with `userMessage.clientId` equal to their distinct
+  supplied `clientUserMessageId` values. Correlation works, but response receipt
+  does not prove history is already readable. The retry safety gate therefore
+  fails for this build; do not silently assume it passed.
+- §15.6: `thread/queue/add {threadId,input,clientUserMessageId}` returned
+  `{queuedSubmission:{id,input,clientUserMessageId}}`. An immediate queue/list
+  returned it in `data` with `nextCursor:null`. After it started automatically,
+  queue/list was empty and the next turn's user message carried that client ID.
+  Queue methods are accepted live but absent from generated `ClientRequest`;
+  their small adapters must be documented and separately tested.
+- §15.7: the configured `anthropic/claude-fable-5-1` model produced
+  `final_answer` for a one-line reply and `commentary` then `final_answer` for
+  the approval probe. No null or partial_answer phases occurred in these samples;
+  that does not prove they cannot occur or establish app rendering.
+- §15.11: `thread/settings/update` with the thread's existing model and
+  reasoning effort returned `{}` while the thread was idle. This method is absent
+  from generated `ClientRequest` and requires a verified compatibility adapter.
+
+### Pending live Telegram verification
+
+The §15.4 real-group rate-limit soak, §15.5 bot-owned forum service-message echo,
+and §15.8 iOS/Android/desktop command-tap checks are pending live verification.
+No Telegram credentials were provided to this probe and no real Bot API call was
+made; fake budgets are conservative test assumptions, not measured thresholds.

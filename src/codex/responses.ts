@@ -1,0 +1,38 @@
+import type { InitializeResponse } from "./generated/InitializeResponse.js";
+import type { GetAccountRateLimitsResponse } from "./generated/v2/GetAccountRateLimitsResponse.js";
+import type { ModelListResponse } from "./generated/v2/ModelListResponse.js";
+import type { SkillsListResponse } from "./generated/v2/SkillsListResponse.js";
+import type { ThreadArchiveResponse } from "./generated/v2/ThreadArchiveResponse.js";
+import type { ThreadItemsListResponse } from "./generated/v2/ThreadItemsListResponse.js";
+import type { ThreadListResponse } from "./generated/v2/ThreadListResponse.js";
+import type { ThreadLoadedListResponse } from "./generated/v2/ThreadLoadedListResponse.js";
+import type { ThreadReadResponse } from "./generated/v2/ThreadReadResponse.js";
+import type { ThreadResumeResponse } from "./generated/v2/ThreadResumeResponse.js";
+import type { ThreadSetNameResponse } from "./generated/v2/ThreadSetNameResponse.js";
+import type { ThreadStartResponse } from "./generated/v2/ThreadStartResponse.js";
+import type { ThreadTurnsListResponse } from "./generated/v2/ThreadTurnsListResponse.js";
+import type { ThreadUnarchiveResponse } from "./generated/v2/ThreadUnarchiveResponse.js";
+import type { ThreadUnsubscribeResponse } from "./generated/v2/ThreadUnsubscribeResponse.js";
+import type { TurnInterruptResponse } from "./generated/v2/TurnInterruptResponse.js";
+import type { TurnStartResponse } from "./generated/v2/TurnStartResponse.js";
+import type { TurnSteerResponse } from "./generated/v2/TurnSteerResponse.js";
+export interface Responses {
+  initialize: InitializeResponse;
+  "thread/start": ThreadStartResponse;
+  "thread/resume": ThreadResumeResponse;
+  "thread/archive": ThreadArchiveResponse;
+  "thread/unarchive": ThreadUnarchiveResponse;
+  "thread/list": ThreadListResponse;
+  "thread/loaded/list": ThreadLoadedListResponse;
+  "thread/read": ThreadReadResponse;
+  "thread/turns/list": ThreadTurnsListResponse;
+  "thread/items/list": ThreadItemsListResponse;
+  "thread/name/set": ThreadSetNameResponse;
+  "thread/unsubscribe": ThreadUnsubscribeResponse;
+  "turn/start": TurnStartResponse;
+  "turn/steer": TurnSteerResponse;
+  "turn/interrupt": TurnInterruptResponse;
+  "skills/list": SkillsListResponse;
+  "model/list": ModelListResponse;
+  "account/rateLimits/read": GetAccountRateLimitsResponse;
+}

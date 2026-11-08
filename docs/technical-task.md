@@ -1,6 +1,6 @@
 # codex_telegram_client — Technical Task
 
-Status: draft v8, under review. Implementation has not started.
+Status: implementation in progress; verified protocol corrections are recorded below.
 
 ## 1. Purpose
 
@@ -50,7 +50,7 @@ Non-goals (this iteration)
 ## 3. Verified environment facts and assumptions
 
 Checked on the target host (Codex CLI 0.164.0, Node 24.21); commands and
-evidence are in `docs/protocol-notes.md`. Items marked *verify* are assumptions
+evidence are in `docs/protocol-notes.md`. Items marked _verify_ are assumptions
 that the work item in §15 confirms before dependent code is written; if an
 assumption fails, this document is updated first.
 
@@ -66,7 +66,7 @@ assumption fails, this document is updated first.
    `turn/started|completed`, `item/started|completed`, `item/agentMessage/delta`,
    `item/reasoning/summaryTextDelta`, `item/commandExecution/outputDelta`, `turn/plan/updated`,
    `thread/queue/changed`, `model/rerouted`, `serverRequest/resolved`, `error`, `warning`.
-   *Verify (§15.2):* which lifecycle notifications reach every connection and which
+   _Verify (§15.2):_ which lifecycle notifications reach every connection and which
    only subscribed ones.
 5. Server requests: `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`,
    `item/permissions/requestApproval`, `item/tool/requestUserInput`, `item/tool/call`,
@@ -75,22 +75,22 @@ assumption fails, this document is updated first.
    differ per method (permission approvals require a profile and scope; command
    and file approvals carry context, not a decision list). A `requestUserInput`
    question is `{ id, header, question, isOther, isSecret, options | null }`.
-   *Verify (§15.9):* whether open requests are re-issued to a new connection on
+   _Verify (§15.9):_ whether open requests are re-issued to a new connection on
    `thread/resume`.
 6. `turn/start.input[]`: `text {text, text_elements[]}`, `localImage {path}`, `image`,
    `localAudio {path}`, `audio`, `skill {name,path}`, `mention`. `turn/start` accepts
    `clientUserMessageId`; the generated `userMessage` item has a `clientId` field;
    `thread/queue/list` returns `QueuedSubmission { id, input, clientUserMessageId }`, so
-   queued inputs are correlatable without echo support. *Verify (§15.6):* that
+   queued inputs are correlatable without echo support. _Verify (§15.6):_ that
    `clientId` echoes `clientUserMessageId`, and whether `turn/steer` accepts one. No
    generic file input exists. `localAudio` is model audio input, not transcription.
 7. `Thread.status` is runtime status (`notLoaded|idle|active|systemError`), not archive
    state. Archive membership is only observable through `thread/list(archived)` and
-   the archive notifications. `thread/read` establishes existence. *Verify (§15.5):*
+   the archive notifications. `thread/read` establishes existence. _Verify (§15.5):_
    whether archive, unarchive and rename advance `recencyAt`; §6.6 does not depend
    on it but its latency does.
 8. `thread/list` is backed by the rollout store, so CLI-created threads appear.
-   *Verify (§15.5):* whether a `thread/start`ed thread with no turn is listed, and
+   _Verify (§15.5):_ whether a `thread/start`ed thread with no turn is listed, and
    whether the daemon auto-names app-server threads (emits `thread/name/updated`)
    and whether an explicit `thread/name/set` suppresses that.
 9. OpenCodex (`http://127.0.0.1:10101/v1`) serves `POST /v1/audio/transcriptions`
@@ -99,10 +99,10 @@ assumption fails, this document is updated first.
 11. The `agentMessage` item carries `phase: "commentary" | "partial_answer" | "final_answer" | null`
     (generated `MessagePhase`); its documentation says providers do not emit it
     consistently and `null` means unknown. `item/started` carries the whole item, so
-    a provider-set phase is known at start. *Verify (§15.7):* which phases the
+    a provider-set phase is known at start. _Verify (§15.7):_ which phases the
     default models emit in practice, whether `null` and phased items mix within a
     turn, and how the app renders `partial_answer`.
-12. *Verify (§15.8):* the directory where Codex stores generated images
+12. _Verify (§15.8):_ the directory where Codex stores generated images
     (expected under `$CODEX_HOME`), since §9.6 exempts it from the deny list.
 
 Telegram Bot API constraints (reference and FAQ): about 20 messages per minute
@@ -119,14 +119,14 @@ admins post as `GroupAnonymousBot`.
 
 ## 4. Architecture
 
-````
+```
 Telegram Bot API  ◄── long polling / sendMessage / forum topic API ──►  codex_telegram_client
                                                                               │
                                                                    JSON-RPC 2.0 over WebSocket
                                                                    over the daemon's Unix socket
                                                                               ▼
                                                               codex app-server daemon (per account)
-````
+```
 
 Modules under `src/`: `codex/` (connection, correlation, dispatch, reconnect, generated
 types), `telegram/` (one-chat bot, send queue, forum ops, files), `sync/` (mapping,
@@ -192,8 +192,9 @@ and, when the client itself unsubscribed a thread for idleness,
 its first send (§6.3), at startup step 6, and on every reconcile tick for any
 mapped, non-orphaned thread that `thread/loaded/list` shows loaded while not
 subscribed — except threads this client unsubscribed for idleness, which are
-resumed only when the loaded entry shows runtime status `active` or a
-`thread/status/changed` to `active` arrives (if §15.2 shows those are global).
+resumed only when `thread/read` reports runtime status `active` or a
+global `thread/status/changed` to `active` arrives. `thread/loaded/list` contains
+thread IDs only, so a loaded entry itself has no status.
 
 `topics.last_activity_at` is the completion time of the last turn the client
 finalized or deliberately skipped; `mapThread` (§6.4) sets it to the thread's
@@ -207,7 +208,7 @@ This keeps a turn that ran between ticks visible without mirroring transcripts
 
 `codex.unsubscribe_idle_hours` defaults to 0 (never unsubscribe) and exists for
 operators who find, from the §15.2 pinning check, that subscriptions hold threads
-in memory. *Verify (§15.2):* `thread/resume` on a loaded thread is side-effect free;
+in memory. _Verify (§15.2):_ `thread/resume` on a loaded thread is side-effect free;
 whether a subscription pins the thread.
 
 ## 6. Topics and threads
@@ -289,21 +290,20 @@ the row id so they exist before the thread does.
   same row shape, written in one transaction: the thread id moves to
   `former_thread_id`, `thread_id` becomes `NULL`, `orphaned=1`, `orphan_cause` and
   `orphaned_at` are set, and the row is skipped by rendering, discovery and the
-  loaded-list diff. (1) *Topic deleted in Telegram* (not reported by Telegram;
+  loaded-list diff. (1) _Topic deleted in Telegram_ (not reported by Telegram;
   detected when a send fails with "message thread not found"): if
   `sync.archive_on_topic_deleted` (default true) the same transaction writes
   `desired_archived=true` from telegram, and §6.6 step 1 applies unapplied intents
   on orphaned rows against `former_thread_id`, so a failed or interrupted
   `thread/archive` is retried like any other intent. The resulting `thread/archived`
-  is absorbed by the tombstone rule below. (2) *Thread absent in Codex* (§6.6
+  is absorbed by the tombstone rule below. (2) _Thread absent in Codex_ (§6.6
   step 4): the topic is closed; nothing is sent to the daemon.
   Tombstone rule: notifications for a `former_thread_id` (`thread/archived`,
   `thread/name/updated`, `thread/status/changed`, `thread/closed`) are ignored.
   Recreation happens only through `mapThread` (§6.4), and only on evidence of
   activity after the deletion: discovery when `recencyAt > orphaned_at`,
-  `thread/unarchived`, or `turn/started` if §15.2 shows that notification is global
-  (orphaned rows are not subscribed, so otherwise discovery is the mechanism and
-  its latency applies). The file registry is per thread, so old `/get` commands
+  `thread/unarchived`. Turn notifications are subscription-only; discovery is
+  the mechanism for activity on orphaned threads, and its latency applies. The file registry is per thread, so old `/get` commands
   keep working in the new topic, and the former topic's inbox and outbox stay
   deliverable (§9.6). `/sync` and `/status` list orphaned rows.
 - A message in a closed topic gets "this chat is archived; reopen the topic to
@@ -325,8 +325,8 @@ the row id so they exist before the thread does.
   is mapped, nothing; otherwise `mapThread`.
 - `thread/unarchived` for an unmapped thread (including a `former_thread_id`) →
   `mapThread`, then normal handling; for a mapped thread → `desired_archived=false`
-  from codex, `reopenForumTopic`. `turn/started` for an unmapped thread → `mapThread`
-  only if §15.2 shows the notification is global; it cannot otherwise arrive.
+  from codex, `reopenForumTopic`. Turn notifications are subscription-only, so new activity on an unmapped
+  thread is found through discovery, not `turn/started`.
 - `thread/name/updated` → if different from the confirmed Telegram name:
   `desired_name` from codex, `editForumTopic`, `name_source=codex`. This is how a
   provisional General title becomes Codex's title (subject to §3.8).
@@ -346,7 +346,7 @@ the feature.
 
 6.6 Reconcile. Runs at startup (§5.4 step 5), on reconnect, every
 `sync.reconcile_interval_s` (default 60) and on `/sync`. Never destructive. A tick is
-either *partial* (the default) or *complete* (every `sync.full_scan_every_ticks`
+either _partial_ (the default) or _complete_ (every `sync.full_scan_every_ticks`
 ticks, default 10, plus startup, reconnect and `/sync`). Every `thread/list` call
 passes explicit filters: `modelProviders: []` (all providers, so threads recorded
 under a previous provider configuration are not invisible), `sourceKinds` set to
@@ -384,7 +384,7 @@ preconditions.
    (about 20 requests per 1000 threads) and every mapped thread is classified as
    non-archived, archived or absent; absent ones get `existence_check_pending=1`.
    Mapped threads older than the discovery cutoff are checked by complete ticks
-   only. *Verify (§15.5):* if archive, unarchive and rename advance `recencyAt`,
+   only. _Verify (§15.5):_ if archive, unarchive and rename advance `recencyAt`,
    partial ticks already see them and `full_scan_every_ticks` can be raised; if
    not, the complete tick is the mechanism and the worst-case latency is
    `full_scan_every_ticks × interval` (10 minutes by default).
@@ -441,9 +441,9 @@ staged and not mentioned to the model.
 7.4 Other files, and the two text transformations. A document is saved into the
 inbox and a line is appended to the text:
 
-````
+```
 Attached file: /abs/inbox/report.pdf
-````
+```
 
 with a `text_elements` entry (`byteRange` in UTF-8 bytes via `Buffer.byteLength`,
 `placeholder` = file name). App rendering of such spans is unverified and not a
@@ -467,7 +467,7 @@ cwd inventory whose name equals `word` or `word` with `_` → `-` (if both forms
 exact match wins) → `skill { name, path }` plus the rest as `text`; otherwise plain
 text. `setMyCommands` (chat scope) registers client commands plus user-level skills
 (not project skills) whose mapped names are valid `[a-z0-9_]{1,32}`, alphabetical,
-up to the 100 cap. *Verify (§15.6):* whether the app also includes `$skill` in the
+up to the 100 cap. _Verify (§15.6):_ whether the app also includes `$skill` in the
 `text` item, and mirror that.
 
 7.7 Sender attribution. Stored per input. Nothing added to the prompt.
@@ -493,16 +493,11 @@ transaction just before the call) → `sent | uncertain | failed`.
 - Default (`turns.retry_uncertain = false`): no automatic retry; the row stays
   `uncertain` and the user is told "I can't tell whether this reached Codex; resend
   if needed".
-- Opt-in (`turns.retry_uncertain = true`): if nothing matches and the thread is
-  idle on two reads 5 s apart, retry exactly once with the same
-  `clientUserMessageId` (`attempts` becomes 2; a `steer` is retried as `turn/start`
-  because the original turn is over) and post "re-sent after a connection
-  loss"; a second unconfirmed outcome → `failed` with a notice. This option
-  accepts a residual risk of duplicate execution: even if §15.6 confirms that the
-  daemon records the user message before responding, a handler from the dropped
-  connection may still be pending when the new connection sees the thread idle.
-  The option is for operators who prefer an occasional duplicate turn to asking
-  for a resend; D8 records the default.
+- `turns.retry_uncertain = true` is unavailable on Codex 0.164.0 and is rejected
+  at configuration load: live probes show `turn/start` and `turn/steer` respond
+  before the user message is recorded, so absence from history is not conclusive.
+  The option remains in the schema for a future daemon version verified to record
+  before responding; no uncertain input is retried on this version.
 
 Text comparison never decides delivery. Queue operations follow the same rules.
 
@@ -539,8 +534,8 @@ overwritten by a stale streaming edit. Lane 4 coalesces by `(kind, target)`.
 
 9.2 Commentary versus final answer. Codex emits many `agentMessage` items per turn.
 Classification uses `phase` (§3.11): `final_answer` → final; `commentary` →
-commentary; `partial_answer` and `null` → undetermined. A turn runs in *phase mode*
-if its first agent message carries a non-null phase, otherwise in *fallback mode*.
+commentary; `partial_answer` and `null` → undetermined. A turn runs in _phase mode_
+if its first agent message carries a non-null phase, otherwise in _fallback mode_.
 Only final answers get their own Telegram message(s), produced by one idempotent
 `finalizeItem(turn, item)` function that renders, chunks, registers files and
 native images (§9.6–9.7), records `rendered_items` / `output_media`, and sets
@@ -552,7 +547,7 @@ It runs:
   finalized: on the last agent message of the turn whose phase is not explicitly
   `commentary` (this is the whole rule in fallback mode, and the safety net in
   phase mode for a final answer that arrived with `null` or `partial_answer`).
-  *Verify (§15.7):* whether an answer can be split across several trailing
+  _Verify (§15.7):_ whether an answer can be split across several trailing
   `partial_answer` items; if so, the trailing run of undetermined items is
   concatenated and finalized as one.
 
@@ -819,16 +814,16 @@ users, icon ids, and the voice endpoint with a 1 s silent clip.
 
 ## 11. Client commands
 
-| Command | Scope | Effect |
-|---|---|---|
-| `/stop` | topic | `turn/interrupt` |
-| `/status` | topic or General | thread id, model, effort, cwd, running state, rate limits, open requests, failed sends; in General also orphaned rows |
-| `/model [name]` | topic | buttons from `model/list`, or set via `thread/settings/update` (*verify §15.11*) |
-| `/effort [level]` | topic | same for reasoning effort |
-| `/archive` | topic | `thread/archive` |
-| `/get_<slug>`, `/get <slug>` | topic | deliver a registered file (§9.7) |
-| `/sync` | General | run the reconcile now; report changes and rows still creating |
-| `/new [cwd]` | General | per-user one-shot cwd for the next opener (§6.8); no argument clears |
+| Command                      | Scope            | Effect                                                                                                                |
+| ---------------------------- | ---------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `/stop`                      | topic            | `turn/interrupt`                                                                                                      |
+| `/status`                    | topic or General | thread id, model, effort, cwd, running state, rate limits, open requests, failed sends; in General also orphaned rows |
+| `/model [name]`              | topic            | buttons from `model/list`, or set via `thread/settings/update` (_verify §15.11_)                                      |
+| `/effort [level]`            | topic            | same for reasoning effort                                                                                             |
+| `/archive`                   | topic            | `thread/archive`                                                                                                      |
+| `/get_<slug>`, `/get <slug>` | topic            | deliver a registered file (§9.7)                                                                                      |
+| `/sync`                      | General          | run the reconcile now; report changes and rows still creating                                                         |
+| `/new [cwd]`                 | General          | per-user one-shot cwd for the next opener (§6.8); no argument clears                                                  |
 
 ## 12. Data model
 
@@ -881,34 +876,34 @@ when upgrading Codex on the host. No CI dependency on a Codex binary.
 
 ## 14. Behaviors carried over from the cc-connect fork
 
-| cc-connect fork feature | Here |
-|---|---|
-| Native private topic openers (#1) | Not needed: General flow (§6.3) |
-| Resume failure policy (#2) | `thread/resume` failure posts an error; no silent new thread |
-| Downtime summaries (#3) | §9.11 |
-| Sessions across directories (#4) | `thread/list` without cwd filter |
-| Voice via Realtime gateway (#9) | §8, HTTP endpoint |
-| Read receipts (#10) | §9.10 |
-| Topic/supergroup/archive sync (#7, #11, #15, #17) | §6.4, §6.6 |
-| Native skills from slash commands (#13) | §7.6 |
-| Topic status icons (#12) | §6.5 |
-| Long button labels (#20) | §9.9 |
-| Persistent typing (#22) | §9.10 |
-| Busy-message steering and `/queue` (#21) | `turns.busy_policy` |
-| Rich replies and collapsed progress (#23) | §9.2–9.4 |
-| Shared Codex server (#25) | The only mode (§5) |
-| Preserve session on effort change (#26) | `thread/settings/update` |
-| Captionless images (#27) | §7.2 |
-| Response files without agent-side commands (#28) | §9.6–9.7 |
+| cc-connect fork feature                           | Here                                                         |
+| ------------------------------------------------- | ------------------------------------------------------------ |
+| Native private topic openers (#1)                 | Not needed: General flow (§6.3)                              |
+| Resume failure policy (#2)                        | `thread/resume` failure posts an error; no silent new thread |
+| Downtime summaries (#3)                           | §9.11                                                        |
+| Sessions across directories (#4)                  | `thread/list` without cwd filter                             |
+| Voice via Realtime gateway (#9)                   | §8, HTTP endpoint                                            |
+| Read receipts (#10)                               | §9.10                                                        |
+| Topic/supergroup/archive sync (#7, #11, #15, #17) | §6.4, §6.6                                                   |
+| Native skills from slash commands (#13)           | §7.6                                                         |
+| Topic status icons (#12)                          | §6.5                                                         |
+| Long button labels (#20)                          | §9.9                                                         |
+| Persistent typing (#22)                           | §9.10                                                        |
+| Busy-message steering and `/queue` (#21)          | `turns.busy_policy`                                          |
+| Rich replies and collapsed progress (#23)         | §9.2–9.4                                                     |
+| Shared Codex server (#25)                         | The only mode (§5)                                           |
+| Preserve session on effort change (#26)           | `thread/settings/update`                                     |
+| Captionless images (#27)                          | §7.2                                                         |
+| Response files without agent-side commands (#28)  | §9.6–9.7                                                     |
 
 ## 15. Work breakdown
 
-Dependency order. *Verify* items record results in `docs/protocol-notes.md`; a
+Dependency order. _Verify_ items record results in `docs/protocol-notes.md`; a
 contradicted assumption updates this document before dependent code.
 
 1. Scaffold: TypeScript strict, ESM, Node 24, `tsx`, `tsc`, `node:test`, Biome,
    `protocol:generate`.
-2. `codex/` client with fake-server tests. *Verify:* notification scope; `thread/resume`
+2. `codex/` client with fake-server tests. _Verify:_ notification scope; `thread/resume`
    on a loaded thread; whether subscriptions pin threads; `initialize` response
    contents; `serverRequest/resolved` semantics.
 3. `store/` (including the `updates` journal and `sends`), `config/`.
@@ -918,31 +913,31 @@ contradicted assumption updates this document before dependent code.
    measured 429 thresholds for sends and edits, so the fake's budget model is
    calibrated rather than assumed.
 5. `sync/`: intents, desired state, both directions, `mapThread`, partial and
-   complete reconcile, orphaning and tombstones, icons. *Verify:* `thread/start`
+   complete reconcile, orphaning and tombstones, icons. _Verify:_ `thread/start`
    without a turn in `thread/list`; daemon auto-naming and `thread/name/set`
    interaction; whether archive, unarchive and rename advance `recencyAt`; what
    `thread/list` returns when `modelProviders` and `sourceKinds` are omitted (the
    client passes them explicitly either way); whether bots receive their own
    `forum_topic_*` service messages.
 6. `turns/` input: inputs/input_updates, assembly, text, images, albums, files,
-   skills per cwd, steer/queue, uncertain-input resolution. *Verify:* `clientId`
+   skills per cwd, steer/queue, uncertain-input resolution. _Verify:_ `clientId`
    echo; whether the `userMessage` item is recorded before the `turn/start`,
    `turn/steer` and `thread/queue/add` responses (gates `turns.retry_uncertain`);
    `turn/steer` and `clientUserMessageId`; `thread/queue/list` contents until a
    submission starts; app skill frame shape.
 7. `render/` and output: phase and fallback modes, `finalizeItem` with
    `finalized_at`, streaming with revisions, chunking, HTML validity, progress, turn
-   end, recovery (§9.8). *Verify:* phases emitted by the default models, `null` and
+   end, recovery (§9.8). _Verify:_ phases emitted by the default models, `null` and
    `partial_answer` mixing within a turn, whether an answer can span several
    `partial_answer` items, `partial_answer` presentation in the app.
 8. `files/`: classification with exemptions, deny list and roots, registry,
-   snapshots, `/get`, native images with `output_media`. *Verify:* Codex's
+   snapshots, `/get`, native images with `output_media`. _Verify:_ Codex's
    generated-image directory. Manual command-tap check on iOS, Android, desktop.
 9. Approvals and questions: adapters per method, question types, per-question
-   answers, stale handling. *Verify:* re-issue on resume.
+   answers, stale handling. _Verify:_ re-issue on resume.
 10. `voice/`.
 11. Receipts, typing, downtime drain, General cleanup, `/new` per user, `/status` and
-    `/sync` reporting of failed sends and orphaned rows. *Verify:*
+    `/sync` reporting of failed sends and orphaned rows. _Verify:_
     `thread/settings/update` outside a running turn; app rendering of `text_elements`
     spans (informational).
 12. `ctc doctor`, `ctc link`, systemd user unit template, README.
@@ -1025,8 +1020,8 @@ with a budget model calibrated by §15.4; fault injection where stated.
 18. Daemon restarts → reconnect, `in_flight` inputs resolved against
     `thread/turns/list` (and `thread/queue/list` for queued ones), no duplicate turn.
     With `retry_uncertain = false` (default) and no match → "resend if needed"
-    notice, no retry. With `retry_uncertain = true` and no match on two idle reads →
-    one retry; an uncertain `steer` is retried as `turn/start`.
+    notice, no retry. With `retry_uncertain = true` → configuration is rejected with the verified
+    response-before-history reason; neither a start nor a steer is retried.
 19. Five topics streaming with 30 commentary items each → final answers arrive
     within the fake's budget, no 429; commentary shows in progress messages only.
     A fallback-mode turn (null phases) → answer posted at `turn/completed`, not
@@ -1076,9 +1071,7 @@ with a budget model calibrated by §15.4; fault injection where stated.
   dropped.
 - D7 Archived threads never seen by the group are not backfilled as closed
   topics.
-- D8 Automatic re-send of an input whose delivery is uncertain is off by default
-  (`turns.retry_uncertain`). The daemon offers correlation (`clientId`) but no
-  idempotency or draining guarantee for requests from a dropped connection, so a
-  retry can duplicate a turn even after the §15.6 checks pass; the default
-  favours asking the user to resend, and the option is documented as accepting
-  that residual risk.
+- D8 Automatic re-send of an uncertain input is disabled. `retry_uncertain=true`
+  is rejected on 0.164.0 because successful start/steer responses precede history
+  persistence. Re-enabling the option requires verifying a newer daemon records
+  the input before responding; correlation alone does not provide idempotency.
