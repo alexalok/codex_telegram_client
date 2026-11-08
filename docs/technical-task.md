@@ -1,6 +1,6 @@
 # codex_telegram_client — Technical Task
 
-Status: draft v6, under review. Implementation has not started.
+Status: draft v7, under review. Implementation has not started.
 
 ## 1. Purpose
 
@@ -363,10 +363,11 @@ preconditions.
    duplicate thread is found by discovery and gets its own topic), and unapplied
    `desired_name` / `desired_archived` values (re-issue the RPC or Bot API call;
    for orphaned rows the RPC targets `former_thread_id` and no Bot API call is made).
-2. Discovery: page the non-archived list; threads with `recencyAt` (or `createdAt`
-   when null) after `sync_state.discovery_cutoff` that are unmapped go to `mapThread`
-   (§6.4), as do threads matching a `former_thread_id` whose `recencyAt` is after
-   that row's `orphaned_at`. On a partial tick paging stops once a page is entirely
+2. Discovery: page the non-archived list. For each unmapped thread, first look
+   for a tombstone (`former_thread_id` match): if one exists, the thread goes to
+   `mapThread` (§6.4) only when `recencyAt > orphaned_at`, and the ordinary cutoff
+   rule is not consulted; otherwise it goes to `mapThread` when `recencyAt` (or
+   `createdAt` when null) is after `sync_state.discovery_cutoff`. On a partial tick paging stops once a page is entirely
    older than the cutoff. The cutoff is set on first run from `sync.backfill`
    (`none`: now, `all`: 0, or a duration) and never moves. Archived threads are not
    discovered: a thread the group never saw does not get a closed topic (D7).
@@ -696,14 +697,18 @@ approve for session where the type permits, decline), permission approvals offer
 the profile/scope choices from the request. `item/tool/requestUserInput` renders one
 message per question following the generated question type: `options` as buttons
 (numbered buttons for long labels), `options = null` or `isOther` → free text accepted
-as a reply to that question message, `isSecret` → reply only. Secret replies never
-reach disk: the poller checks each incoming update, before journaling it, against
-the message ids of open secret questions (from `server_requests`, so the check
-survives restarts) and journals a redacted copy (text replaced by a marker,
-`state = processed`); the answer is held in memory, the Telegram reply is deleted
-after it is read, and it is never echoed. A restart before all answers are in
-makes the request stale and the question is asked again if the daemon re-issues
-it. Non-secret answers are stored per question in `server_request_answers`; the
+as a reply to that question message, `isSecret` → reply only, and the question
+text ends with "reply to this message to answer" (a plain message is a steer and
+would be journaled and sent to Codex as such). Secret replies never reach disk:
+the poller checks each incoming update, before journaling it, against
+`secret_message_ids` of **every** retained `server_requests` row, whatever its state
+(open, stale or resolved; rows are kept 7 days), and journals a redacted copy
+(text replaced by a marker, `state = processed`). For an open request the answer is
+held in memory; for a stale or resolved one the reply is deleted and answered
+with "this question has expired" without persisting its contents. The Telegram
+reply is deleted after it is read and never echoed. A restart before all answers
+are in makes the request stale and the question is asked again if the daemon
+re-issues it. Non-secret answers are stored per question in `server_request_answers`; the
 aggregate response is sent when every question is answered; a plain topic
 message is always a steer. Callbacks and replies are checked against
 `allowed_user_ids`. Resolution is atomic per question; later taps get "already
@@ -856,6 +861,7 @@ files         file_id INTEGER PK, thread_id, path, content_key TEXT, size, slug,
 inbox_files   id INTEGER PK, topic_id, message_id, path, size, created_at
 server_requests local_id INTEGER PK, thread_id, turn_id, rpc_id TEXT, method TEXT, params TEXT (JSON),
               message_ids TEXT (JSON), secret_message_ids TEXT (JSON), state TEXT, created_at, resolved_at NULL
+              -- rows retained 7 days after resolution so secret replies can still be recognized
 server_request_answers request_local_id INTEGER, question_id TEXT, answer TEXT, PRIMARY KEY(request_local_id, question_id)
 ```
 
@@ -1034,13 +1040,18 @@ with a budget model calibrated by §15.4; fault injection where stated.
     line, and an old `/get` command in it delivers the file; a file from the former
     topic's inbox mentioned by Codex → delivered. With
     `archive_on_topic_deleted = false` and no activity after the deletion → the next
-    complete scan recreates nothing; a new turn on the thread → recreated.
+    complete scan recreates nothing, including when
+    `discovery_cutoff < recencyAt < orphaned_at`; a new turn on the thread → recreated.
 24. A secret `requestUserInput` answered by reply → the journal row is redacted, the
-    reply is deleted, the answer is not in any table. Narrow `include_sources` to
-    `["appServer"]` after a CLI thread was mapped → its archive state is still
-    reconciled and `thread/read` is not called for it every tick. A 20 MB document
-    in topic A and a text message in topic B at the same time → B's turn starts
-    before A's download finishes.
+    reply is deleted, the answer is not in any table. Restart the client, then
+    reply to the now-stale secret question → journal row redacted, reply deleted,
+    "expired" answer, nothing persisted.
+25. Narrow `include_sources` to `["appServer"]` after a CLI thread was mapped → its
+    archive state is still reconciled and `thread/read` is not called for it every
+    tick.
+26. A 20 MB document in topic A and a text message in topic B at the same time →
+    B's turn starts before A's download finishes; two messages in topic A → the
+    second is sent as a steer only after the first's `turn/start` returned.
 
 ## 17. Open decisions
 
