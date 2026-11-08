@@ -1,6 +1,6 @@
 # codex_telegram_client — Technical Task
 
-Status: draft v7, under review. Implementation has not started.
+Status: draft v8, under review. Implementation has not started.
 
 ## 1. Purpose
 
@@ -700,9 +700,10 @@ message per question following the generated question type: `options` as buttons
 as a reply to that question message, `isSecret` → reply only, and the question
 text ends with "reply to this message to answer" (a plain message is a steer and
 would be journaled and sent to Codex as such). Secret replies never reach disk:
-the poller checks each incoming update, before journaling it, against
-`secret_message_ids` of **every** retained `server_requests` row, whatever its state
-(open, stale or resolved; rows are kept 7 days), and journals a redacted copy
+the poller checks each incoming update, before journaling it, against the
+`secret_prompts` table — one row per secret question message ever posted, never
+pruned, since the Telegram message stays replyable indefinitely — and journals a
+redacted copy
 (text replaced by a marker, `state = processed`). For an open request the answer is
 held in memory; for a stale or resolved one the reply is deleted and answered
 with "this question has expired" without persisting its contents. The Telegram
@@ -860,8 +861,8 @@ files         file_id INTEGER PK, thread_id, path, content_key TEXT, size, slug,
               first_message_id, created_at, UNIQUE(thread_id, path, content_key), UNIQUE(thread_id, slug)
 inbox_files   id INTEGER PK, topic_id, message_id, path, size, created_at
 server_requests local_id INTEGER PK, thread_id, turn_id, rpc_id TEXT, method TEXT, params TEXT (JSON),
-              message_ids TEXT (JSON), secret_message_ids TEXT (JSON), state TEXT, created_at, resolved_at NULL
-              -- rows retained 7 days after resolution so secret replies can still be recognized
+              message_ids TEXT (JSON), state TEXT, created_at, resolved_at NULL
+secret_prompts message_id INTEGER PK, request_local_id INTEGER, created_at   -- never pruned (§9.9)
 server_request_answers request_local_id INTEGER, question_id TEXT, answer TEXT, PRIMARY KEY(request_local_id, question_id)
 ```
 
@@ -1045,7 +1046,8 @@ with a budget model calibrated by §15.4; fault injection where stated.
 24. A secret `requestUserInput` answered by reply → the journal row is redacted, the
     reply is deleted, the answer is not in any table. Restart the client, then
     reply to the now-stale secret question → journal row redacted, reply deleted,
-    "expired" answer, nothing persisted.
+    "expired" answer, nothing persisted; the same after the request row has been
+    pruned.
 25. Narrow `include_sources` to `["appServer"]` after a CLI thread was mapped → its
     archive state is still reconciled and `thread/read` is not called for it every
     tick.
