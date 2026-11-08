@@ -105,8 +105,8 @@ identifier `gpt-4o-transcribe`. The Realtime transcription WebSocket
 
 - `MessagePhase = "commentary" | "partial_answer" | "final_answer"`; the `agentMessage`
   item has `phase: MessagePhase | null` and the type's doc comment says providers do
-  not emit it consistently and `null` must be read as "unknown". `ItemStartedNotification`
-  carries the full item, so a provider-set phase is visible at `item/started`.
+  not emit it consistently and `null` must be read as "unknown". `ItemStartedNotification` carries the item shape, but live 0.164.0 supplies
+  `phase: null` at start and the actual phase only at `item/completed`.
 - `QueuedSubmission = { id, input: UserInput[], clientUserMessageId }` is what
   `thread/queue/list` returns; `thread/queue/changed { threadId }` is the notification.
 - `ToolRequestUserInputQuestion = { id, header, question, isOther, isSecret, options | null }`.
@@ -303,3 +303,22 @@ No supported standalone daemon transcription facility was established for this
 installed build. Keep §8's HTTP transcription path; no native audio implementation
 or billable audio probe was added. This is a bounded documentation finding,
 not proof that unpublished/internal facilities cannot exist; recheck on upgrades.
+
+## Live trial round 1 (2026-11-08, 0.164.0)
+
+The orchestrator observed real Telegram topics and daemon notifications, with
+read-only evidence in `/tmp/ctc-trial/ctc.log` and `/tmp/ctc-trial/state/state.db`.
+Agent messages started with null phase, received deltas, then completed with
+commentary/final_answer. Therefore phase cannot be decided from the start frame.
+`TOPIC_NOT_MODIFIED` was returned by no-op topic edits and must mean success.
+The trial exposed "paginated_threads is not supported yet" and
+`RpcError(thread/resume): list_turns is not supported yet`; these are transient
+unavailability, not proof that a thread is missing. The first error's method was
+not captured, so no method attribution is inferred. RPC errors now include method.
+The config path `/tmp/ctc-trial/config.toml` shared its parent with the working
+folder; denying the whole parent incorrectly blocked files. Only the file itself
+is denied. User decision: archive now deletes Telegram topics; unarchive recreates
+one. No-op name probes detect deletion within a bounded round-robin scan; exact
+`TOPIC_ID_INVALID` is treated as missing alongside "message thread not found".
+`scripts/probes/trial-app.mjs` reproduces app-side start/turn/archive/unarchive
+operations for the trial. The implementation agent did not restart the trial.

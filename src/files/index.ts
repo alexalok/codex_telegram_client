@@ -126,7 +126,12 @@ export class Files {
     readonly store: Store,
     readonly sender: Sender,
     readonly config: Config,
-    readonly configDir = join(homedir(), ".config", "codex_telegram_client"),
+    readonly configPath = join(
+      homedir(),
+      ".config",
+      "codex_telegram_client",
+      "config.toml",
+    ),
   ) {}
   async classify(topic: Topic, input: string): Promise<string | null> {
     const expanded = input
@@ -153,6 +158,7 @@ export class Files {
         return resolve(root);
       }
     };
+    if (path === (await canonical(this.configPath))) return null;
     const exemptions = rows.flatMap((row) => [
       join(this.config.state.dir, "topics", String(row.id), "inbox"),
       join(this.config.state.dir, "topics", String(row.id), "outbox"),
@@ -164,7 +170,6 @@ export class Files {
       this.config.codex.home,
       join(homedir(), ".ssh"),
       join(homedir(), ".gnupg"),
-      this.configDir,
       this.config.state.dir,
     ])
       if (inside(await canonical(root), path)) return null;

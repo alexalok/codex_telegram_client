@@ -1,6 +1,6 @@
 import { rm } from "node:fs/promises";
 import { join, relative } from "node:path";
-import { CodexClient } from "../codex/client.js";
+import { CodexClient, DeferredRpcError } from "../codex/client.js";
 import type { ServerNotification } from "../codex/generated/ServerNotification.js";
 import type { Thread } from "../codex/generated/v2/Thread.js";
 import type { ThreadListResponse } from "../codex/generated/v2/ThreadListResponse.js";
@@ -45,6 +45,7 @@ export interface Topic {
   created_at: number;
   updated_at: number;
   user_name_reapplied: number;
+  last_probed_at: number;
 }
 export class Sync {
   readonly locks = new KeyedWorkers();
@@ -156,7 +157,14 @@ export class Sync {
     }
   }
   async resume(row: Topic): Promise<void> {
-    if (!row.thread_id || row.codex_archived || row.orphaned) return;
+    if (
+      !row.thread_id ||
+      row.codex_archived ||
+      row.desired_archived === 1 ||
+      row.orphaned ||
+      !this.codex.available(row.thread_id)
+    )
+      return;
     const resumed = await this.codex.resume(row.thread_id);
     if (resumed.thread.status.type === "active") {
       const page = await this.codex.call("thread/turns/list", {
@@ -173,6 +181,7 @@ export class Sync {
     return this.locks.run(`thread:${thread.id}`, async () => {
       const mapped = this.byThread(thread.id);
       if (mapped) return mapped;
+      if (!this.codex.available(thread.id)) return;
       const tombstone = this.store.get<Topic>(
         "SELECT * FROM topics WHERE former_thread_id=? ORDER BY orphaned_at DESC LIMIT 1",
         thread.id,
@@ -180,6 +189,7 @@ export class Sync {
       if (
         tombstone &&
         !forced &&
+        tombstone.orphan_cause !== "thread archived" &&
         (thread.recencyAt ?? thread.createdAt) * 1000 <=
           (tombstone.orphaned_at ?? 0)
       )
@@ -213,11 +223,24 @@ export class Sync {
         thread.cwd,
         thread.name || thread.preview.slice(0, 40) || "New chat",
         thread.name,
-        latest,
+        tombstone?.last_activity_at ?? latest,
         Date.now(),
         Date.now(),
       );
       let row = await this.createTopic(Number(inserted.lastInsertRowid));
+      if (
+        tombstone?.desired_name_from === "telegram" &&
+        tombstone.desired_name_applied_at === null &&
+        tombstone.desired_name
+      ) {
+        this.nameIntent(row.id, tombstone.desired_name, "telegram");
+        await this.applyIntents(row.id);
+        this.store.run(
+          "UPDATE topics SET desired_name_applied_at=? WHERE id=?",
+          Date.now(),
+          tombstone.id,
+        );
+      }
       await this.resume(row);
       row = this.topic(row.id);
       const label =
@@ -319,32 +342,45 @@ export class Sync {
             row.desired_archived ? "thread/archive" : "thread/unarchive",
             { threadId },
           );
-      } else if (
-        (!row.orphaned || row.orphan_cause === "thread absent") &&
-        row.message_thread_id !== null
-      ) {
-        try {
-          await this.sender.action(
-            row.desired_archived ? "closeForumTopic" : "reopenForumTopic",
-            { message_thread_id: row.message_thread_id },
-          );
-        } catch (error) {
-          if (
-            !(error instanceof BotError) ||
-            (!error.topicMissing && !error.notModified)
-          )
-            throw error;
+        this.store.run(
+          "UPDATE topics SET codex_archived=? WHERE id=?",
+          row.desired_archived,
+          id,
+        );
+        if (row.desired_archived && !row.orphaned) {
+          this.archiveIntent(id, true, "codex");
+          await this.applyIntents(id);
+          return;
+        }
+      } else if (row.desired_archived) {
+        if (!row.orphaned) this.detach(id, "thread archived");
+        if (
+          row.message_thread_id !== null &&
+          row.orphan_cause !== "topic deleted"
+        ) {
+          try {
+            await this.sender.action("deleteForumTopic", {
+              message_thread_id: row.message_thread_id,
+            });
+          } catch (error) {
+            if (
+              !(error instanceof BotError) ||
+              (!error.topicMissing && !error.notModified)
+            )
+              throw error;
+          }
         }
       }
       this.store.run(
-        "UPDATE topics SET tg_closed=?,codex_archived=?,desired_archived_applied_at=? WHERE id=?",
-        row.desired_archived,
+        "UPDATE topics SET codex_archived=?,desired_archived_applied_at=? WHERE id=?",
         row.desired_archived,
         Date.now(),
         id,
       );
-      if (row.desired_archived && threadId)
+      if (row.desired_archived && threadId) {
         this.codex.subscribed.delete(threadId);
+        this.activeTurns.delete(threadId);
+      }
       if (
         !row.desired_archived &&
         row.desired_name_applied_at === null &&
@@ -354,7 +390,12 @@ export class Sync {
     }
   }
   async telegramService(message: Message): Promise<void> {
-    if (!topicThreadId(message)) return;
+    if (
+      !topicThreadId(message) ||
+      message.forum_topic_closed ||
+      message.forum_topic_reopened
+    )
+      return;
     const row =
       this.byTelegram(topicThreadId(message)) ??
       this.insertTelegram(
@@ -372,10 +413,6 @@ export class Sync {
         );
         this.nameIntent(row.id, message.forum_topic_edited.name, "telegram");
       }
-      if (message.forum_topic_closed)
-        this.archiveIntent(row.id, true, "telegram");
-      if (message.forum_topic_reopened)
-        this.archiveIntent(row.id, false, "telegram");
       if (this.codex.connected || !row.thread_id)
         await this.applyIntents(row.id);
     });
@@ -485,6 +522,19 @@ export class Sync {
       }
       await this.applyIntents(id);
     });
+  }
+  private detach(id: number, cause: string): void {
+    const row = this.topic(id);
+    this.store.run(
+      "UPDATE topics SET former_thread_id=thread_id,thread_id=NULL,orphaned=1,orphan_cause=?,orphaned_at=? WHERE id=?",
+      cause,
+      Date.now(),
+      id,
+    );
+    if (row.thread_id) {
+      this.codex.subscribed.delete(row.thread_id);
+      this.activeTurns.delete(row.thread_id);
+    }
   }
   async orphan(
     id: number,
@@ -600,6 +650,8 @@ export class Sync {
   }
   async reconcile(complete = false): Promise<void> {
     return this.locks.run("reconcile", async () => {
+      await this.probeTopics();
+      if (!this.codex.available()) return;
       const nextTick = this.ticks + 1;
       complete =
         complete ||
@@ -661,6 +713,7 @@ export class Sync {
           } while (cursor);
         }
         for (const { thread, archived } of seen.values()) {
+          if (!this.codex.available(thread.id)) continue;
           try {
             let row = this.byThread(thread.id);
             if (!row && !archived) {
@@ -670,8 +723,9 @@ export class Sync {
               );
               if (
                 tombstone
-                  ? (thread.recencyAt ?? thread.createdAt) * 1000 >
-                    (tombstone.orphaned_at ?? 0)
+                  ? tombstone.orphan_cause === "thread archived" ||
+                    (thread.recencyAt ?? thread.createdAt) * 1000 >
+                      (tombstone.orphaned_at ?? 0)
                   : (thread.recencyAt ?? thread.createdAt) * 1000 >= cutoff
               )
                 row = await this.mapThread(thread);
@@ -682,7 +736,7 @@ export class Sync {
               Number(archived),
               row.id,
             );
-            if (Boolean(row.tg_closed) !== archived)
+            if (archived || Boolean(row.codex_archived) !== archived)
               await this.lifecycle(
                 archived ? "thread/archived" : "thread/unarchived",
                 { threadId: thread.id },
@@ -696,7 +750,8 @@ export class Sync {
               this.locks.run(row.id, () => this.applyIntents(row.id)),
             );
           } catch (error) {
-            console.error("Topic reconcile failed", thread.id, String(error));
+            if (!(error instanceof DeferredRpcError))
+              console.error("Topic reconcile failed", thread.id, String(error));
           }
         }
         if (complete)
@@ -733,7 +788,7 @@ export class Sync {
                   );
                   if (row.missing_ticks + 1 >= 2)
                     await this.orphan(row.id, "thread absent");
-                } else
+                } else if (!(error instanceof DeferredRpcError))
                   console.error("Existence check failed", row.thread_id, error);
               }
             }),
@@ -744,11 +799,37 @@ export class Sync {
         if (complete) this.store.setState("last_full_scan_tick", this.ticks);
       } catch (error) {
         this.forceComplete = true;
-        throw error;
+        if (!(error instanceof DeferredRpcError)) throw error;
       } finally {
         await this.safe("loaded reconciliation", () => this.loaded());
       }
     });
+  }
+  private async probeTopics(): Promise<void> {
+    const rows = this.store.all<Topic>(
+      "SELECT * FROM topics WHERE orphaned=0 AND message_thread_id IS NOT NULL AND desired_archived IS NOT 1 ORDER BY last_probed_at,id LIMIT ?",
+      Math.min(this.config.sync.read_batch, this.config.sync.topic_probe_batch),
+    );
+    for (const row of rows)
+      await this.safe(`topic probe:${row.id}`, () =>
+        this.locks.run(row.id, async () => {
+          this.store.run(
+            "UPDATE topics SET last_probed_at=? WHERE id=?",
+            Date.now(),
+            row.id,
+          );
+          try {
+            await this.sender.action("editForumTopic", {
+              message_thread_id: row.message_thread_id,
+              name: row.tg_name.slice(0, 128),
+            });
+          } catch (error) {
+            if (error instanceof BotError && error.topicMissing)
+              await this.orphan(row.id, "topic deleted");
+            else throw error;
+          }
+        }),
+      );
   }
   private async safe(
     label: string,
@@ -757,10 +838,12 @@ export class Sync {
     try {
       await work();
     } catch (error) {
-      console.error(label, String(error));
+      if (!(error instanceof DeferredRpcError))
+        console.error(label, String(error));
     }
   }
   private async loaded(): Promise<void> {
+    if (!this.codex.available()) return;
     const loaded = await this.codex.call("thread/loaded/list", {});
     for (const threadId of loaded.data) {
       const row = this.byThread(threadId);
@@ -768,6 +851,8 @@ export class Sync {
         !row ||
         row.orphaned ||
         row.codex_archived ||
+        row.desired_archived === 1 ||
+        !this.codex.available(threadId) ||
         this.codex.subscribed.has(threadId)
       )
         continue;

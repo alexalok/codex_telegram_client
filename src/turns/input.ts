@@ -2,7 +2,11 @@ import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { basename, join, parse } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { CodexClient, ConnectionLost } from "../codex/client.js";
+import {
+  CodexClient,
+  ConnectionLost,
+  DeferredRpcError,
+} from "../codex/client.js";
 import type { SkillMetadata } from "../codex/generated/v2/SkillMetadata.js";
 import type { TextElement } from "../codex/generated/v2/TextElement.js";
 import type { UserInput } from "../codex/generated/v2/UserInput.js";
@@ -221,20 +225,16 @@ export class Inputs {
       if (["sent", "failed", "uncertain"].includes(input.state)) return;
       let topic = this.sync.topic(input.topic_id);
       if (topic.orphaned) return;
-      if (topic.tg_closed || topic.codex_archived) {
-        await this.sync.notice(
-          topic,
-          `closed:${id}`,
-          "this chat is archived; reopen the topic to continue",
-        );
-        this.store.run("UPDATE inputs SET state='failed' WHERE id=?", id);
-        return;
-      }
+      if (topic.codex_archived || topic.desired_archived === 1) return;
       if (input.state === "assembling") {
         try {
           await this.assemble(input, topic);
         } catch (error) {
-          if (error instanceof ConnectionLost) return;
+          if (
+            error instanceof ConnectionLost ||
+            error instanceof DeferredRpcError
+          )
+            return;
           await this.fail(input, topic, error);
           return;
         }
@@ -343,11 +343,16 @@ export class Inputs {
           return;
         }
       }
-      if (!this.codex.connected) return;
+      if (!this.codex.connected || !this.codex.available(topic.thread_id ?? ""))
+        return;
       try {
         topic = await this.sync.ensureThread(topic.id);
       } catch (error) {
-        if (error instanceof ConnectionLost) return;
+        if (
+          error instanceof ConnectionLost ||
+          error instanceof DeferredRpcError
+        )
+          return;
         await this.fail(input, topic, error);
         return;
       }
@@ -658,10 +663,15 @@ export class Inputs {
     } catch (error) {
       this.store.run(
         "UPDATE inputs SET state=? WHERE id=?",
-        error instanceof ConnectionLost ? "uncertain" : "failed",
+        error instanceof ConnectionLost
+          ? "uncertain"
+          : error instanceof DeferredRpcError
+            ? "pending"
+            : "failed",
         input.id,
       );
-      if (error instanceof ConnectionLost) return;
+      if (error instanceof ConnectionLost || error instanceof DeferredRpcError)
+        return;
       {
         await this.sync.notice(topic, `input-error:${input.id}`, String(error));
         throw error;
@@ -681,7 +691,8 @@ export class Inputs {
       try {
         await this.process(input.id);
       } catch (error) {
-        console.error("Input recovery failed", input.id, String(error));
+        if (!(error instanceof DeferredRpcError))
+          console.error("Input recovery failed", input.id, String(error));
       }
   }
   async recoverUncertain(): Promise<void> {
@@ -692,7 +703,14 @@ export class Inputs {
       "SELECT * FROM inputs WHERE state='uncertain' AND NOT EXISTS (SELECT 1 FROM sends WHERE owner_kind='notice' AND owner_id='uncertain:'||inputs.id AND state='done')",
     )) {
       const topic = this.sync.topic(input.topic_id);
-      if (!topic.thread_id || topic.orphaned || topic.codex_archived) continue;
+      if (
+        !topic.thread_id ||
+        topic.orphaned ||
+        topic.codex_archived ||
+        topic.desired_archived === 1 ||
+        !this.codex.available(topic.thread_id)
+      )
+        continue;
       await this.codex.resume(topic.thread_id);
       let found: string | null = null;
       let queued = false;

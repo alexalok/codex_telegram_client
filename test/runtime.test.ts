@@ -212,7 +212,7 @@ test("startup_order_drains_creates_recovers_releases_then_scans_and_starts_one_p
       42,
       `${h.dir}/custom-config`,
     );
-    assert.equal(app.files.configDir, `${h.dir}/custom-config`);
+    assert.equal(app.files.configPath, `${h.dir}/custom-config`);
     const topic = app.sync.insertTelegram(40, "a");
     const loadedTopic = app.sync.insertTelegram(41, "loaded-only");
     h.store.run(

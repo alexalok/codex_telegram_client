@@ -136,3 +136,14 @@ test("review2_uncertain_input_journal_prunes_after_notice_is_delivered", () => {
     db.close();
   }
 });
+
+test("live_topic_probe_budget_defaults_to_five_and_can_be_disabled", () => {
+  const text =
+    '[telegram]\ntoken_env="T"\nchat_id=-100\nallowed_user_ids=[7]\n';
+  assert.equal(loadConfig(text, { T: "x" }).sync.topic_probe_batch, 5);
+  assert.equal(
+    loadConfig(`${text}[sync]\ntopic_probe_batch=0\n`, { T: "x" }).sync
+      .topic_probe_batch,
+    0,
+  );
+});

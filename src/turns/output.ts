@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { CodexClient } from "../codex/client.js";
+import { type CodexClient, DeferredRpcError } from "../codex/client.js";
 import type { ServerNotification } from "../codex/generated/ServerNotification.js";
 import type { ThreadItem } from "../codex/generated/v2/ThreadItem.js";
 import type { ThreadItemsListResponse } from "../codex/generated/v2/ThreadItemsListResponse.js";
@@ -39,6 +39,8 @@ interface Memory {
   turn: Turn;
   items: Map<string, ThreadItem>;
   headline: string;
+  headlineItemId: string | null;
+  safeHeadlines: Map<string, string>;
   actions: Map<string, string>;
   progressRevision: number;
 }
@@ -90,12 +92,20 @@ export class Outputs {
       if (this.closed) return;
       const topic = this.sync.byThread(threadId);
       if (!this.usable(topic)) return;
-      await this.notification(topic, notification);
+      try {
+        await this.notification(topic, notification);
+      } catch (error) {
+        if (!(error instanceof DeferredRpcError)) throw error;
+      }
     });
   }
   private usable(topic: Topic | undefined): topic is Topic {
     return (
-      !!topic?.thread_id && !topic.orphaned && topic.message_thread_id !== null
+      !!topic?.thread_id &&
+      !topic.orphaned &&
+      !topic.codex_archived &&
+      topic.desired_archived !== 1 &&
+      topic.message_thread_id !== null
     );
   }
   private row(id: string): TurnRow {
@@ -125,6 +135,8 @@ export class Outputs {
         turn,
         items: new Map(),
         headline: "",
+        headlineItemId: null,
+        safeHeadlines: new Map(),
         actions: new Map(),
         progressRevision: Date.now(),
       };
@@ -140,9 +152,11 @@ export class Outputs {
     );
     if (incoming) {
       state.turn = incoming;
-      for (const item of incoming.items ?? []) state.items.set(item.id, item);
+      for (const item of incoming.items ?? []) {
+        state.items.set(item.id, item);
+        this.observe(state, item, incoming.status !== "inProgress");
+      }
     }
-    for (const item of state.items.values()) this.observe(state, item);
     return state;
   }
   private local(turnId: string, items: ThreadItem[]): boolean {
@@ -158,18 +172,45 @@ export class Outputs {
         ),
     );
   }
-  private observe(state: Memory, item: ThreadItem): void {
+  private headline(
+    state: Memory,
+    itemId: string,
+    text: string,
+    safe = false,
+  ): void {
+    state.headline = text;
+    state.headlineItemId = itemId;
+    if (safe && text.trim() && state.safeHeadlines.get(itemId) !== text) {
+      state.safeHeadlines.delete(itemId);
+      state.safeHeadlines.set(itemId, text);
+    }
+  }
+  private safeHeadline(state: Memory): string {
+    return [...state.safeHeadlines.values()].at(-1) || "Done.";
+  }
+  private observe(state: Memory, item: ThreadItem, completed = false): void {
     if (item.type === "userMessage" && this.local(state.turn.id, [item]))
       this.store.run(
         "UPDATE turns SET started_by='telegram' WHERE turn_id=?",
         state.turn.id,
       );
-    if (item.type === "agentMessage")
+    if (item.type === "agentMessage" && completed)
       this.store.run(
-        "UPDATE turns SET mode=? WHERE turn_id=? AND mode IS NULL",
+        "UPDATE turns SET mode=CASE WHEN mode='phase' OR ?='phase' THEN 'phase' ELSE 'fallback' END WHERE turn_id=?",
         item.phase === null ? "fallback" : "phase",
         state.turn.id,
       );
+    if (item.type === "agentMessage" && item.phase === "commentary")
+      this.headline(state, item.id, item.text, true);
+    if (item.type === "reasoning" && item.summary.length)
+      this.headline(state, item.id, item.summary.join("\n"), true);
+    if (
+      completed &&
+      item.type !== "agentMessage" &&
+      item.type !== "userMessage" &&
+      item.type !== "reasoning"
+    )
+      this.action(state, item);
   }
   private async notification(
     topic: Topic,
@@ -182,6 +223,7 @@ export class Outputs {
           event.params.turn.id,
           event.params.turn,
         );
+        await this.progress(topic, state);
         for (const item of state.items.values())
           if (item.type === "userMessage") await this.quote(topic, state, item);
         return;
@@ -192,26 +234,29 @@ export class Outputs {
         const state = this.ensure(threadId, turnId);
         if (this.row(turnId).completed_at !== null) return;
         state.items.set(item.id, item);
-        this.observe(state, item);
+        this.observe(state, item, event.method === "item/completed");
         if (item.type === "userMessage") {
+          await this.progress(topic, state);
           await this.quote(topic, state, item);
           return;
         }
         if (item.type === "agentMessage") {
-          if (
-            this.row(turnId).mode === "phase" &&
-            item.phase === "final_answer"
-          ) {
+          if (item.phase === "final_answer") {
             if (event.method === "item/completed")
               await this.finalize(topic, state, item);
             else await this.placeholder(topic, state, item);
           } else {
-            state.headline = item.text;
+            this.headline(
+              state,
+              item.id,
+              item.text,
+              item.phase === "commentary",
+            );
             await this.progress(topic, state);
           }
         } else {
           if (item.type === "reasoning")
-            state.headline = item.summary.join("\n");
+            this.headline(state, item.id, item.summary.join("\n"), true);
           else this.action(state, item);
           await this.progress(topic, state);
         }
@@ -224,10 +269,10 @@ export class Outputs {
         const item = state.items.get(itemId);
         if (item?.type !== "agentMessage") return; // Completion/history supplies missed starts.
         item.text += delta;
-        if (this.row(turnId).mode === "phase" && item.phase === "final_answer")
+        if (item.phase === "final_answer")
           this.schedule(itemId, state, () => this.stream(topic, state, item));
         else {
-          state.headline = item.text;
+          this.headline(state, item.id, item.text, item.phase === "commentary");
           await this.progress(topic, state);
         }
         return;
@@ -235,24 +280,33 @@ export class Outputs {
       case "item/reasoning/summaryTextDelta": {
         const state = this.ensure(event.params.threadId, event.params.turnId);
         if (this.row(state.turn.id).completed_at !== null) return;
-        state.headline = (state.headline + event.params.delta).slice(-1000);
+        this.headline(
+          state,
+          event.params.itemId,
+          (
+            (state.safeHeadlines.get(event.params.itemId) ?? "") +
+            event.params.delta
+          ).slice(-1000),
+          true,
+        );
         await this.progress(topic, state);
         return;
       }
       case "item/commandExecution/outputDelta": {
         const state = this.ensure(event.params.threadId, event.params.turnId);
         if (this.row(state.turn.id).completed_at !== null) return;
-        state.actions.set(
-          event.params.itemId,
-          event.params.delta.trim().split("\n").at(-1) ?? "Command running",
-        );
+        const label =
+          event.params.delta.trim().split("\n").at(-1) || "Command running";
+        state.actions.set(event.params.itemId, label);
+        this.headline(state, event.params.itemId, label, true);
         await this.progress(topic, state);
         return;
       }
       case "turn/plan/updated": {
         const state = this.ensure(event.params.threadId, event.params.turnId);
         if (this.row(state.turn.id).completed_at !== null) return;
-        if (event.params.explanation) state.headline = event.params.explanation;
+        if (event.params.explanation)
+          this.headline(state, "plan", event.params.explanation, true);
         for (const [i, step] of event.params.plan.entries())
           state.actions.set(`plan:${i}`, `${step.status}: ${step.step}`);
         await this.progress(topic, state);
@@ -286,12 +340,22 @@ export class Outputs {
           ...state.items,
           ...event.params.turn.items.map((item) => [item.id, item] as const),
         ]);
-        for (const item of state.items.values()) this.observe(state, item);
+        for (const item of state.items.values())
+          this.observe(state, item, true);
         await this.complete(topic, state);
         return;
       }
       case "error":
-        if (event.params.willRetry) return;
+        if (event.params.willRetry) {
+          const state = this.ensure(event.params.threadId, event.params.turnId);
+          this.headline(
+            state,
+            "retry",
+            `Retrying… ${this.redact(event.params.error.message)}`,
+          );
+          await this.progress(topic, state);
+          return;
+        }
         await this.notice(
           topic,
           `error:${event.params.turnId}:${hash(event.params.error.message)}`,
@@ -335,7 +399,10 @@ export class Outputs {
         label = `Viewing ${item.path}`;
         break;
     }
-    if (label) state.actions.set(item.id, label);
+    if (label) {
+      state.actions.set(item.id, label);
+      this.headline(state, item.id, label, true);
+    }
     while (state.actions.size > 8) {
       const first = state.actions.keys().next().value;
       if (first !== undefined) state.actions.delete(first);
@@ -546,7 +613,11 @@ export class Outputs {
       this.timers.delete(key);
       void this.workers
         .run(state.threadId, async () => {
-          if (this.closed || this.row(state.turn.id).completed_at !== null)
+          if (
+            this.closed ||
+            !this.usable(this.sync.byThread(state.threadId)) ||
+            this.row(state.turn.id).completed_at !== null
+          )
             return;
           if (Date.now() < (this.lastEdit.get(key) ?? 0) + this.interval()) {
             this.schedule(key, state, work);
@@ -581,6 +652,8 @@ export class Outputs {
   private async progress(topic: Topic, state: Memory): Promise<void> {
     if (
       this.config.telegram.progress === "off" ||
+      (!this.config.sync.mirror_external_turns &&
+        this.row(state.turn.id).started_by !== "telegram") ||
       this.row(state.turn.id).completed_at !== null
     )
       return;
@@ -661,6 +734,32 @@ export class Outputs {
     state: Memory,
     item: AgentMessage,
   ): Promise<void> {
+    state.safeHeadlines.delete(item.id);
+    if (state.headlineItemId === item.id) {
+      state.headline = this.safeHeadline(state);
+      state.headlineItemId = null;
+      const progressId = this.row(state.turn.id).progress_message_id;
+      this.cancel(`progress:${state.turn.id}`);
+      if (progressId !== null && this.config.telegram.progress !== "off") {
+        try {
+          await this.sender.edit(
+            topic.id,
+            progressId,
+            ++state.progressRevision,
+            {
+              text: this.progressHtml(state),
+              parse_mode: "HTML",
+            },
+          );
+        } catch (error) {
+          console.error(
+            "Progress answer cleanup failed",
+            this.redact(String(error)),
+          );
+        }
+        this.lastEdit.set(`progress:${state.turn.id}`, Date.now());
+      }
+    }
     let row = this.renderRow(state, item);
     if (row.finalized_at !== null) return;
     this.cancel(item.id);
@@ -823,7 +922,7 @@ export class Outputs {
               {
                 text: escapeHtml(
                   this.redact(
-                    state.headline.trim().split("\n")[0] || "Working…",
+                    this.safeHeadline(state).trim().split("\n")[0] || "Done.",
                   ).slice(0, 500),
                 ),
                 parse_mode: "HTML",
@@ -924,7 +1023,8 @@ export class Outputs {
       (item): item is AgentMessage =>
         item.type === "agentMessage" && item.phase === "final_answer",
     );
-    if (last && this.row(turn.id).mode === "phase") {
+    await this.progress(topic, state);
+    if (last) {
       const row = this.renderRow(state, last);
       if (row.finalized_at === null) {
         await this.placeholder(topic, state, last);
@@ -934,10 +1034,22 @@ export class Outputs {
   }
   /** Called by Sync after resume; its own worker buffers live notifications. */
   resume(topic: Topic): Promise<void> {
-    if (!this.usable(topic) || topic.codex_archived || this.closed)
+    if (
+      !this.usable(topic) ||
+      !this.codex.available(topic.thread_id as string) ||
+      this.closed
+    )
       return Promise.resolve();
     const threadId = topic.thread_id as string;
-    return this.workers.run(threadId, () => this.synchronize(topic));
+    return this.workers.run(threadId, async () => {
+      const current = this.sync.topic(topic.id);
+      if (!this.usable(current) || !this.codex.available(threadId)) return;
+      try {
+        await this.synchronize(current);
+      } catch (error) {
+        if (!(error instanceof DeferredRpcError)) throw error;
+      }
+    });
   }
   private async synchronize(topic: Topic): Promise<void> {
     if (!topic.thread_id) return;
@@ -1027,15 +1139,22 @@ export class Outputs {
   }
   async recover(): Promise<void> {
     const rows = this.store.all<Topic>(
-      "SELECT DISTINCT p.* FROM topics p JOIN turns t ON t.thread_id=p.thread_id WHERE p.orphaned=0 AND p.codex_archived=0 AND (t.completed_at IS NULL OR t.finalize_pending=1 OR EXISTS (SELECT 1 FROM rendered_items r WHERE r.turn_id=t.turn_id AND (r.finalized_at IS NULL AND t.status='completed' OR EXISTS (SELECT 1 FROM output_media m WHERE m.item_id=r.item_id AND m.state NOT IN ('done','failed')))))",
+      "SELECT DISTINCT p.* FROM topics p JOIN turns t ON t.thread_id=p.thread_id WHERE p.orphaned=0 AND p.codex_archived=0 AND COALESCE(p.desired_archived,0)<>1 AND (t.completed_at IS NULL OR t.finalize_pending=1 OR EXISTS (SELECT 1 FROM rendered_items r WHERE r.turn_id=t.turn_id AND (r.finalized_at IS NULL AND t.status='completed' OR EXISTS (SELECT 1 FROM output_media m WHERE m.item_id=r.item_id AND m.state NOT IN ('done','failed')))))",
     );
     await Promise.all(
       rows.map((topic) =>
         this.workers.run(topic.thread_id as string, async () => {
           try {
-            await this.codex.resume(topic.thread_id as string);
-            await this.synchronize(topic);
+            const current = this.sync.topic(topic.id);
+            if (
+              !this.usable(current) ||
+              !this.codex.available(current.thread_id as string)
+            )
+              return;
+            await this.codex.resume(current.thread_id as string);
+            await this.synchronize(current);
           } catch (error) {
+            if (error instanceof DeferredRpcError) return;
             console.error(
               "Output recovery failed",
               topic.thread_id,

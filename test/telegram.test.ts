@@ -240,3 +240,32 @@ test("review3_429_preserves_fifo_within_its_lane", async () => {
   await Promise.all([first, second]);
   assert.deepEqual(events, ["first", "first", "second"]);
 });
+
+test("live_TOPIC_NOT_MODIFIED_is_success_for_all_topic_mutations", async () => {
+  const { harness } = await import("./helpers/harness.js");
+  const h = await harness();
+  try {
+    h.setBotHandler(() => {
+      throw Error("Bad Request: TOPIC_NOT_MODIFIED");
+    });
+    for (const method of [
+      "editForumTopic",
+      "closeForumTopic",
+      "reopenForumTopic",
+    ])
+      assert.equal(
+        await h.sender.action(method, { message_thread_id: 40, name: "same" }),
+        true,
+      );
+    assert.equal(
+      await h.sender.action(
+        "editForumTopic",
+        { message_thread_id: 40, icon_custom_emoji_id: "same" },
+        4,
+      ),
+      true,
+    );
+  } finally {
+    await h.close();
+  }
+});

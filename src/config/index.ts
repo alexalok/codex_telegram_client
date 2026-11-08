@@ -28,6 +28,7 @@ export function loadConfig(
       "reconcile_interval_s",
       "full_scan_every_ticks",
       "read_batch",
+      "topic_probe_batch",
       "backfill",
       "include_sources",
       "include_cwd_prefixes",
@@ -58,9 +59,9 @@ export function loadConfig(
     if (typeof v !== "string") throw Error(`${s}.${k} must be a string`);
     return v;
   };
-  const num = (s: string, k: string, d: number) => {
+  const num = (s: string, k: string, d: number, minimum = 1) => {
     const v = section(s)[k] ?? d;
-    if (typeof v !== "number" || !Number.isSafeInteger(v) || v <= 0)
+    if (typeof v !== "number" || !Number.isSafeInteger(v) || v < minimum)
       throw Error(`${s}.${k} must be positive integer`);
     return v;
   };
@@ -167,6 +168,7 @@ export function loadConfig(
       reconcile_interval_s: num("sync", "reconcile_interval_s", 60),
       full_scan_every_ticks: num("sync", "full_scan_every_ticks", 10),
       read_batch: num("sync", "read_batch", 20),
+      topic_probe_batch: num("sync", "topic_probe_batch", 5, 0),
       backfill,
       include_sources: strings("sync", "include_sources", [
         "appServer",

@@ -1,7 +1,7 @@
 import { stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import type { CodexClient } from "./codex/client.js";
+import { type CodexClient, DeferredRpcError } from "./codex/client.js";
 import type { ServerNotification } from "./codex/generated/ServerNotification.js";
 import type { ServerRequest } from "./codex/generated/ServerRequest.js";
 import type { Model } from "./codex/generated/v2/Model.js";
@@ -48,12 +48,12 @@ export class ClientRuntime {
     readonly sender: Sender,
     readonly config: Config,
     readonly botId: number,
-    configDir?: string,
+    configPath?: string,
   ) {
     this.sync = new Sync(store, codex, sender, config);
     this.inputs = new Inputs(store, codex, sender, this.sync, config);
     this.outputs = new Outputs(store, codex, sender, this.sync, config);
-    this.files = new Files(store, sender, config, configDir);
+    this.files = new Files(store, sender, config, configPath);
     this.requests = new Requests(store, codex, sender, this.sync, config);
     this.voice = new Voice(config.voice);
     this.poller = new Poller(
@@ -75,6 +75,7 @@ export class ClientRuntime {
     this.poller.onSecret = (update, id) => this.requests.secret(update, id);
   }
   private log(error: unknown): void {
+    if (error instanceof DeferredRpcError) return;
     const message = String(error).replaceAll(
       this.config.telegram.token,
       "[redacted]",
@@ -228,9 +229,6 @@ export class ClientRuntime {
         await this.sync.locks.run(topic.id, () =>
           this.sync.applyIntents(topic.id),
         );
-        await this.sender.action("closeForumTopic", {
-          message_thread_id: topic.message_thread_id,
-        });
         return true;
       }
       if (command === "model" || command === "effort") {

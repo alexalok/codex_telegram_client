@@ -141,4 +141,5 @@ CREATE TABLE server_request_answers (
 `,
   "ALTER TABLE topics ADD COLUMN user_name_reapplied INTEGER NOT NULL DEFAULT 0;",
   "CREATE INDEX input_updates_input ON input_updates(input_id); CREATE INDEX inputs_state ON inputs(state); CREATE INDEX sends_state ON sends(state);",
+  "ALTER TABLE topics ADD COLUMN last_probed_at INTEGER NOT NULL DEFAULT 0;",
 ];

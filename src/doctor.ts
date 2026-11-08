@@ -1,3 +1,6 @@
+import { realpath } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join, relative, resolve } from "node:path";
 import type { CodexClient } from "./codex/client.js";
 import type { Config } from "./config/index.js";
 import type { BotApi } from "./telegram/api.js";
@@ -8,6 +11,35 @@ export async function doctor(
   api: BotApi,
 ): Promise<string[]> {
   const messages: string[] = [];
+  const canonical = async (path: string) => {
+    try {
+      return await realpath(path);
+    } catch {
+      return resolve(path);
+    }
+  };
+  const denied = await Promise.all(
+    [
+      config.codex.home,
+      config.state.dir,
+      join(homedir(), ".ssh"),
+      join(homedir(), ".gnupg"),
+    ].map(canonical),
+  );
+  for (const root of new Set([
+    config.codex.default_cwd,
+    ...config.files.allowed_roots,
+  ])) {
+    const path = await canonical(root);
+    const blocked = denied.find((deny) => {
+      const rel = relative(deny, path);
+      return rel === "" || (!rel.startsWith("..") && !rel.startsWith("/"));
+    });
+    if (blocked)
+      messages.push(
+        `Warning: configured file root ${root} lies inside denied root ${blocked}; files there cannot be delivered (except managed inbox/outbox/generated images)`,
+      );
+  }
   if (!codex.connected) await codex.connect();
   messages.push("Codex daemon connected");
   const me = await api.call<{ id: number; username?: string }>("getMe");

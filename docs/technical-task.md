@@ -45,7 +45,7 @@ Non-goals (this iteration)
 - Other messaging platforms or other agents.
 - Full transcript mirroring of turns typed in the app or CLI (§6.7).
 - Text-to-speech, realtime voice conversation, audio-to-model input.
-- Deleting Telegram topics for any reason other than `thread/deleted`.
+- Preserving Telegram topic contents after archive; archiving deletes the topic.
 
 ## 3. Verified environment facts and assumptions
 
@@ -100,7 +100,7 @@ assumption fails, this document is updated first.
 11. The `agentMessage` item carries `phase: "commentary" | "partial_answer" | "final_answer" | null`
     (generated `MessagePhase`); its documentation says providers do not emit it
     consistently and `null` means unknown. `item/started` carries the whole item, so
-    a provider-set phase is known at start. _Verify (§15.7):_ which phases the
+    live 0.164.0 starts agent messages with `phase: null`; the phase arrives at completion. _Verify (§15.7):_ which phases the
     default models emit in practice, whether `null` and phased items mix within a
     turn, and how the app renders `partial_answer`.
 12. The installed build documents `$CODEX_HOME/generated_images` as its image
@@ -226,7 +226,8 @@ are dropped.
 
 6.2 Mapping and desired state. One row per topic in `topics` (§12). Creation state
 `create_state ∈ {creating_topic, pending_thread, creating_thread, ready}` is separate
-from lifecycle: `tg_closed` / `codex_archived` hold the last confirmed values, and
+from lifecycle: `codex_archived` holds confirmed archive state; `tg_closed` is a
+legacy field no longer updated by close/reopen events, and
 each mirrored attribute has its own intent columns: `desired_name`,
 `desired_name_from ∈ {telegram, codex}`, `desired_name_applied_at`, and
 `desired_archived`, `desired_archived_from`, `desired_archived_applied_at` (`NULL`
@@ -294,22 +295,23 @@ replied-to message ID in that field).
 - `forum_topic_edited` with a name → `desired_name` from telegram and
   `name_source=user`; if the row has a thread, `thread/name/set`; if `pending_thread`,
   only the stored name changes. Icon-only edits are ignored.
-- `forum_topic_closed` → `desired_archived=true` from telegram; `thread/archive` if a
-  thread exists, otherwise just `tg_closed=1` (a closed pending topic stays
-  pending). `forum_topic_reopened` → the reverse. Service messages whose `from` is the
-  bot are ignored; "not modified" errors count as success.
-- **Orphaning** has two causes with different consequences, both ending in the
-  same row shape, written in one transaction: the thread id moves to
+- `forum_topic_closed` and `forum_topic_reopened` are ignored, without state or
+  daemon changes. Topic deletion is the Telegram counterpart of archive.
+  `TOPIC_NOT_MODIFIED` and ordinary "not modified" mutation errors count as success.
+- **Orphaning** has three causes with different consequences, both ending in the
+  same tombstone shape, persisted before the external side effect: the thread id moves to
   `former_thread_id`, `thread_id` becomes `NULL`, `orphaned=1`, `orphan_cause` and
   `orphaned_at` are set, and the row is skipped by rendering, discovery and the
   loaded-list diff. (1) _Topic deleted in Telegram_ (not reported by Telegram;
-  detected when a send fails with "message thread not found"): if
+  detected by a send failure or bounded no-op name probes): if
   `sync.archive_on_topic_deleted` (default true) the same transaction writes
   `desired_archived=true` from telegram, and §6.6 step 1 applies unapplied intents
   on orphaned rows against `former_thread_id`, so a failed or interrupted
   `thread/archive` is retried like any other intent. The resulting `thread/archived`
   is absorbed by the tombstone rule below. (2) _Thread absent in Codex_ (§6.6
-  step 4): the topic is closed; nothing is sent to the daemon.
+  step 4): the topic is deleted; nothing is sent to the daemon. (3) _Thread archived_:
+  persist an orphan-by-archive tombstone and a Codex-sourced deletion intent,
+  then `deleteForumTopic`; retain the registry and former inbox/outbox.
   Tombstone rule: notifications for a `former_thread_id` (`thread/archived`,
   `thread/name/updated`, `thread/status/changed`, `thread/closed`) are ignored.
   Recreation happens only through `mapThread` (§6.4), and only on evidence of
@@ -318,8 +320,7 @@ replied-to message ID in that field).
   the mechanism for activity on orphaned threads, and its latency applies. The file registry is per thread, so old `/get` commands
   keep working in the new topic, and the former topic's inbox and outbox stay
   deliverable (§9.6). `/sync` and `/status` list orphaned rows.
-- A message in a closed topic gets "this chat is archived; reopen the topic to
-  continue" and no turn.
+
 
 6.4 Codex → Telegram.
 
@@ -328,16 +329,18 @@ replied-to message ID in that field).
   (a `former_thread_id` match bypasses the filters, since the group already had
   it). It inserts `(thread_id, creating_topic)`, calls `createForumTopic` through a
   `sends` row named from `thread.name` or the first 40 characters of `preview` (≤ 128),
-  sets `ready` with `last_activity_at` = the thread's latest turn completion (so §5.5
-  replays nothing from history), `thread/resume`s, posts the `preview` quoted and
+  sets `ready` with `last_activity_at` = the previous tombstone's watermark when
+  recreating, otherwise the thread's latest completion (so first mapping replays
+  nothing from history), `thread/resume`s, posts the `preview` quoted and
   labelled by source (§6.7), and for a recreated thread adds one line "topic
   recreated; the previous one was deleted".
 - `thread/started` is buffered while any `thread/start` from this client is
   outstanding (its response handler stores the thread id first). Then: if the id
   is mapped, nothing; otherwise `mapThread`.
 - `thread/unarchived` for an unmapped thread (including a `former_thread_id`) →
-  `mapThread`, then normal handling; for a mapped thread → `desired_archived=false`
-  from codex, `reopenForumTopic`. Turn notifications are subscription-only, so new activity on an unmapped
+  `mapThread` creates a fresh topic and carries forward the previous activity
+  watermark for normal latest-turn catch-up. A non-archived complete-scan entry
+  also recreates an archive tombstone even when recency did not advance. Turn notifications are subscription-only, so new activity on an unmapped
   thread is found through discovery, not `turn/started`.
 - `thread/name/updated` for a `name_source=user` row: the first differing daemon
   name writes a telegram-sourced desired-name intent to reapply the user name;
@@ -347,11 +350,11 @@ replied-to message ID in that field).
 - Otherwise `thread/name/updated` → if different from the confirmed Telegram name:
   `desired_name` from codex, `editForumTopic`, `name_source=codex`. This is how a
   provisional General title becomes Codex's title (subject to §3.8).
-- `thread/archived` → `desired_archived` from codex, `closeForumTopic`.
+- `thread/archived` → persist `desired_archived` and orphan-by-archive, then
+  `deleteForumTopic`; no resume or rendering while archive is pending.
 - `thread/deleted` → `deleteForumTopic` for the mapped row, delete every row whose
   `thread_id` or `former_thread_id` matches together with their
-  `<state_dir>/topics/<topic_id>/` directories and the thread's `files` rows. The only
-  deleting path.
+  `<state_dir>/topics/<topic_id>/` directories and the thread's `files` rows. This permanently removes the retained registry as well.
 - `thread/status/changed`, `turn/started`, `turn/completed` and open server requests
   drive the topic icon (§6.5).
 
@@ -390,7 +393,7 @@ preconditions.
    `createdAt` when null) is after `sync_state.discovery_cutoff`. On a partial tick paging stops once a page is entirely
    older than the cutoff. The cutoff is set on first run from `sync.backfill`
    (`none`: now, `all`: 0, or a duration) and never moves. Archived threads are not
-   discovered: a thread the group never saw does not get a closed topic (D7).
+   discovered: a thread the group never saw does not get a topic (D7).
 3. State: every mapped `ready` thread seen in a list page is compared with its
    confirmed state — seen in the archived list while confirmed non-archived →
    handle as `thread/archived`; seen in the non-archived list while confirmed
@@ -437,7 +440,7 @@ directory. Topics created manually in Telegram ignore it.
 
 6.9 Known limits of two-way sync. Telegram offers no way to list topics or read
 their state, and retains undelivered updates for 24 hours. Telegram-side renames
-and closes made during an outage longer than that are lost and Codex's state
+made during an outage longer than that are lost and Codex's state
 wins at the next reconcile. The startup drain (§9.11) applies retained service
 updates before the reconcile so they win within the window. `/sync` reports what
 it changed and lists rows still in a creating state.
@@ -559,7 +562,11 @@ overwritten by a stale streaming edit. Lane 4 coalesces by `(kind, target)`.
 9.2 Commentary versus final answer. Codex emits many `agentMessage` items per turn.
 Classification uses `phase` (§3.11): `final_answer` → final; `commentary` →
 commentary; `partial_answer` and `null` → undetermined. A turn runs in _phase mode_
-if its first agent message carries a non-null phase, otherwise in _fallback mode_.
+when any completed agent message carries a non-null phase. A null phase at
+`item/started` never decides the mode; fallback is determined from completed
+items. When a progress item is finalized, remove it from the headline and restore
+the last non-answer headline (reasoning/commentary/action, or "Done"). A collapsed
+progress message never contains final-answer text.
 Only final answers get their own Telegram message(s), produced by one idempotent
 `finalizeItem(turn, item)` function that renders, chunks, registers files and
 native images (§9.6–9.7), records `rendered_items` / `output_media`, and sets
@@ -581,11 +588,13 @@ commentary items are shown as the latest line of the turn's progress message
 (§9.4) while the turn runs, are never scanned for paths, and are not shown at
 all when `progress = "off"`.
 
-9.3 Streaming. In phase mode `item/started` for a final-answer item creates a
+9.3 Streaming. If `item/started` already identifies a final-answer item, it creates a
 placeholder and a `rendered_items` row; deltas are flushed by `editMessageText` on an
 interval derived from the edit bucket: `60 s × live_editable_messages /
 edits_per_minute`, floor `telegram.stream_edit_interval_ms` (default 1500), where live
-editable messages include progress messages of running turns. In fallback mode
+editable messages include progress messages of running turns. On live 0.164.0
+phase is normally unknown until completion: deltas update progress and a completed
+final is delivered once while its provisional progress text is removed. In fallback mode
 the final answer is not streamed: deltas update the progress message and the
 answer is posted whole at promotion. Before each edit, open Markdown constructs
 are closed so the HTML is valid. `finalizeItem` renders from the item alone and
@@ -615,7 +624,7 @@ Markdown links and bare absolute paths are considered when the path, after
   `thread_id` or `former_thread_id` is this thread, and Codex's generated-image
   directory (§3.12);
 - deny list, which beats allowed roots: `$CODEX_HOME`, `~/.ssh`, `~/.gnupg`, the client's
-  config directory, `state_dir`;
+  config file itself (not its parent directory), `state_dir`;
 - allowed roots: `files.allowed_roots`, the thread cwd and `/tmp`; within the matched
   root, any dot-prefixed segment below the root denies (`<cwd>/.env` is refused;
   a root under `~/.local/state` is fine).
@@ -816,6 +825,7 @@ unsubscribe_idle_hours = 0          # 0 = keep subscriptions; see §5.5
 reconcile_interval_s = 60
 full_scan_every_ticks = 10          # complete thread/list scans; see §6.6
 read_batch = 20                     # thread/read calls per tick for existence checks
+topic_probe_batch = 5               # no-op name edits per tick, min with read_batch; 0 disables
 backfill = "none"                   # none | all | "7d"
 include_sources = ["appServer", "cli", "vscode"]
 include_cwd_prefixes = []           # empty = all
@@ -866,7 +876,7 @@ SQLite at `<state_dir>/state.db`, WAL, numbered migrations. Subscription state
 ```
 topics        id INTEGER PK, thread_id TEXT UNIQUE NULL, former_thread_id TEXT NULL,
               message_thread_id INTEGER UNIQUE NULL, create_state TEXT, cwd TEXT,
-              name_source TEXT, user_name_reapplied INTEGER DEFAULT 0, tg_name TEXT, tg_closed INTEGER, codex_name TEXT, codex_archived INTEGER,
+              name_source TEXT, user_name_reapplied INTEGER DEFAULT 0, last_probed_at INTEGER DEFAULT 0, tg_name TEXT, tg_closed INTEGER, codex_name TEXT, codex_archived INTEGER,
               desired_name TEXT NULL, desired_name_from TEXT NULL, desired_name_applied_at INTEGER NULL,
               desired_archived INTEGER NULL, desired_archived_from TEXT NULL, desired_archived_applied_at INTEGER NULL,
               opener_input_id INTEGER NULL, forwarded_message_ids TEXT NULL, opener_deleted INTEGER DEFAULT 0,
@@ -988,24 +998,24 @@ with a budget model calibrated by §15.4; fault injection where stated.
 2. Create and name a topic in Telegram, write in it → `thread/start` on that first
    message, `thread/name/set` with the user's name, reply in the topic.
 3. Start a thread in the app → topic appears; a turn from the app → quoted prompt
-   labelled "app"; archive in the app → topic closes; unarchive → reopens. Open an
+   labelled "app"; archive in the app → topic deleted with a tombstone; unarchive → fresh topic. Open an
    old mapped thread in the app and run a 30 s turn between reconcile ticks →
    the answer appears in the topic after the next tick's resume. Run three app
    turns on a loaded thread while the client is down → on restart only the latest
    answer is posted plus "2 earlier turns ran elsewhere and are not shown". With
    `backfill = "all"` and 200 historical threads → topics are created, no
    historical turn is posted.
-4. Close a topic in Telegram → `thread/archive`; reopen → `thread/unarchive`; the bot's
-   own close does not trigger a second archive. Closing a `pending_thread` topic
-   makes no daemon call.
+4. Close/reopen a topic in Telegram → no state or daemon change; delete it →
+   bounded liveness probe or failed send archives the thread. Codex archive deletes
+   its mapped topic, and unarchive recreates it with registry continuity.
 5. Stop the client; create two threads with the CLI; archive a mapped thread
    whose last activity is older than every other thread; start the client → two
-   topics created and the old mapped one closed by the startup complete scan;
+   topics created and the old mapped one deleted by the startup complete scan;
    nothing deleted. A thread recorded under a different model provider is
    discovered too.
 6. A mapped thread is absent from a complete scan → `thread/read` succeeds → nothing,
    flag cleared. Absent again and `thread/read` not-found → `missing_ticks = 1`, still
-   open; on the next tick not-found again → topic closed, row orphaned with
+   open; on the next tick not-found again → topic deleted, row orphaned with
    cause "thread absent", no `thread/archive` sent. A tick with an injected paging
    failure changes nothing. With 50 absent threads and `read_batch = 20`, all 50 are
    read within three ticks.
@@ -1099,16 +1109,33 @@ with a budget model calibrated by §15.4; fault injection where stated.
 - D1 General openers are forwarded into the new topic and deleted from General.
 - D2 cwd for Telegram-created topics: `codex.default_cwd` (default `$HOME`) with the
   per-user `/new <cwd>` override. No project picker.
-- D3 Archive maps to closing; delete only on `thread/deleted`.
+- D3 Archive maps to Telegram topic deletion; unarchive creates a fresh topic.
 - D4 External turns quoted with the source label only.
 - D5 Voice through OpenCodex HTTP transcription; Codex-native paths deferred.
 - D6 `/get_<slug>` command entities instead of `/get file-name.txt` (tappable commands
   cannot carry spaces, dots or hyphens); suffixing follows the requested
   `file-name-1.txt` shape. Confirmed by the user; the inline-button alternative is
   dropped.
-- D7 Archived threads never seen by the group are not backfilled as closed
-  topics.
+- D7 Archived threads never seen by the group are not backfilled.
 - D8 Automatic re-send of an uncertain input is disabled. `retry_uncertain=true`
   is rejected on 0.164.0 because successful start/steer responses precede history
   persistence. Re-enabling the option requires verifying a newer daemon records
   the input before responding; correlation alone does not provide idempotency.
+
+## Live-trial corrections (2026-11-08)
+
+Reconcile probes up to `min(sync.read_batch, sync.topic_probe_batch)` live topics
+oldest-probed first using `editForumTopic` with the same name. `topic_probe_batch`
+defaults to 5; zero disables proactive probes. Persist `topics.last_probed_at`.
+Success / `TOPIC_NOT_MODIFIED` means alive; `TOPIC_ID_INVALID` or "message thread
+not found" means deleted and triggers the usual archive intent. These calls use
+the shared edit bucket (default 60/minute): a 60-second tick adds at most five
+edits by default, reducing capacity available to streaming/topic mutations.
+
+Create a "Working…" progress message at turn start for Telegram and mirrored
+external turns; retryable errors replace its headline with "retrying: …" rather
+than creating a message. Transient daemon "paginated_threads/list_turns is not
+supported yet" errors are deferred for five minutes per thread/global scope,
+logged once per episode and reset on reconnect; never resume an archived thread
+or one with `desired_archived=true`. Doctor warns about allowed roots/default cwd
+inside denied roots. Use `sync.include_cwd_prefixes` to scope a group.

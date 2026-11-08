@@ -15,8 +15,8 @@ test("S5_startup_complete_scan_discovers_cli_and_old_archive_across_providers", 
     await sync.reconcile(true);
     assert.equal(h.store.all("SELECT * FROM topics").length, 2);
     assert.equal(
-      h.store.get("SELECT tg_closed FROM topics WHERE thread_id='a'")
-        ?.tg_closed,
+      h.store.get("SELECT orphaned FROM topics WHERE former_thread_id='a'")
+        ?.orphaned,
       1,
     );
     const lists = h.calls.filter((c) => c.method === "thread/list");
@@ -84,7 +84,7 @@ test("S25_discovery_filters_do_not_hide_existing_mapped_threads", async () => {
     h.config.sync.include_sources = ["appServer"];
     h.archived.add("cli");
     await sync.reconcile(true);
-    assert.equal(h.store.get("SELECT tg_closed FROM topics")?.tg_closed, 1);
+    assert.equal(h.store.get("SELECT orphaned FROM topics")?.orphaned, 1);
     assert.equal(h.calls.filter((x) => x.method === "thread/read").length, 0);
   } finally {
     await h.close();
@@ -107,7 +107,7 @@ test("S4_close_and_reopen_pending_topic_make_no_daemon_calls", async () => {
       forum_topic_created: { name: "My topic" },
     });
     await sync.telegramService({ ...message, forum_topic_closed: {} });
-    assert.equal(sync.byTelegram(44)?.tg_closed, 1);
+    assert.equal(sync.byTelegram(44)?.tg_closed, 0);
     await sync.telegramService({ ...message, forum_topic_reopened: {} });
     assert.equal(sync.byTelegram(44)?.tg_closed, 0);
     assert.equal(
@@ -129,7 +129,7 @@ test("S8_pending_rename_survives_archive_and_applies_only_after_real_unarchive",
     sync.nameIntent(row.id, "New name", "telegram");
     await sync.daemon({ method: "thread/archived", params: { threadId: "a" } });
     assert.equal(sync.topic(row.id).desired_name_applied_at, null);
-    assert.equal(sync.topic(row.id).tg_closed, 1);
+    assert.equal(sync.topic(row.id).orphan_cause, "thread archived");
     await sync.daemon({
       method: "thread/unarchived",
       params: { threadId: "a" },
@@ -188,6 +188,175 @@ test("review2_failed_intent_does_not_block_other_topics_or_absence_orphan", asyn
     await sync.reconcile(true);
     assert.equal(sync.topic(bad.id).orphan_cause, "thread absent");
     assert.equal(sync.topic(bad.id).desired_name, null);
+  } finally {
+    await h.close();
+  }
+});
+
+test("S4_archive_deletes_topic_and_unarchive_recreates_registry_and_watermark", async () => {
+  const h = await harness();
+  try {
+    const sync = new Sync(h.store, h.client, h.sender, h.config);
+    h.addThread("a");
+    await sync.reconcile(true);
+    const original = sync.byThread("a");
+    assert.ok(original);
+    h.store.run(
+      "UPDATE topics SET last_activity_at=123 WHERE id=?",
+      original.id,
+    );
+    h.store.run(
+      "INSERT INTO files(thread_id,path,content_key,size,slug,created_at) VALUES('a','/tmp/file','key',1,'file',0)",
+    );
+    h.archived.add("a");
+    await sync.daemon({ method: "thread/archived", params: { threadId: "a" } });
+    assert.equal(sync.byThread("a"), undefined);
+    assert.equal(sync.topic(original.id).orphan_cause, "thread archived");
+    assert.equal(
+      h.botCalls.filter((c) => c.method === "deleteForumTopic").length,
+      1,
+    );
+    h.archived.delete("a");
+    await sync.reconcile(true);
+    const recreated = sync.byThread("a");
+    assert.ok(recreated);
+    assert.notEqual(recreated.id, original.id);
+    assert.equal(recreated.last_activity_at, 123);
+    assert.equal(h.store.all("SELECT * FROM files").length, 1);
+    assert.ok(
+      !h.botCalls.some(
+        (c) =>
+          c.method === "closeForumTopic" || c.method === "reopenForumTopic",
+      ),
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("live_topic_probes_are_bounded_oldest_first_and_missing_topics_archive", async () => {
+  const h = await harness();
+  try {
+    const sync = new Sync(h.store, h.client, h.sender, h.config);
+    for (let i = 0; i < 12; i++) h.addThread(`p${i}`);
+    await sync.reconcile(true);
+    const probes: number[] = [];
+    const missing = sync.byThread("p7");
+    assert.ok(missing);
+    h.setBotHandler((method, p) => {
+      if (method === "editForumTopic" && p.name) {
+        probes.push(Number(p.message_thread_id));
+        throw Error(
+          p.message_thread_id === missing.message_thread_id
+            ? "Bad Request: TOPIC_ID_INVALID"
+            : "Bad Request: TOPIC_NOT_MODIFIED",
+        );
+      }
+    });
+    for (let i = 0; i < 3; i++) {
+      const before = probes.length;
+      await sync.reconcile();
+      assert.ok(probes.length - before <= 5);
+    }
+    assert.equal(new Set(probes).size, 12);
+    assert.equal(sync.topic(missing.id).orphan_cause, "topic deleted");
+    assert.ok(
+      h.calls.some(
+        (c) => c.method === "thread/archive" && c.params.threadId === "p7",
+      ),
+    );
+    assert.ok(
+      h.store
+        .all<{ last_probed_at: number }>("SELECT last_probed_at FROM topics")
+        .every((r) => r.last_probed_at > 0),
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("live_TOPIC_NOT_MODIFIED_completes_name_intent_and_archive_intent_blocks_resume", async () => {
+  const h = await harness();
+  try {
+    const sync = new Sync(h.store, h.client, h.sender, h.config);
+    h.addThread("a");
+    await sync.reconcile(true);
+    const row = sync.byThread("a");
+    assert.ok(row);
+    h.setBotHandler((method) => {
+      if (method === "editForumTopic")
+        throw Error("Bad Request: TOPIC_NOT_MODIFIED");
+    });
+    sync.nameIntent(row.id, "same", "codex");
+    await sync.applyIntents(row.id);
+    assert.ok(sync.topic(row.id).desired_name_applied_at);
+    sync.archiveIntent(row.id, true, "telegram");
+    h.client.subscribed.clear();
+    const before = h.calls.filter((c) => c.method === "thread/resume").length;
+    await sync.resume(sync.topic(row.id));
+    assert.equal(
+      h.calls.filter((c) => c.method === "thread/resume").length,
+      before,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("live_pending_topic_deletion_survives_restart_without_resuming_archived_thread", async () => {
+  const h = await harness();
+  try {
+    let sync = new Sync(h.store, h.client, h.sender, h.config);
+    h.addThread("a");
+    await sync.reconcile(true);
+    const row = sync.byThread("a");
+    assert.ok(row);
+    h.archived.add("a");
+    h.setBotHandler((method) => {
+      if (method === "deleteForumTopic") throw Error("temporary failure");
+    });
+    await assert.rejects(
+      sync.daemon({ method: "thread/archived", params: { threadId: "a" } }),
+    );
+    assert.equal(sync.topic(row.id).orphaned, 1);
+    assert.equal(sync.topic(row.id).desired_archived_applied_at, null);
+    const before = h.calls.filter((c) => c.method === "thread/resume").length;
+    sync.close();
+    sync = new Sync(h.store, h.client, h.sender, h.config);
+    h.setBotHandler((method) => {
+      if (method === "deleteForumTopic")
+        throw Error("Bad Request: TOPIC_ID_INVALID");
+    });
+    await sync.reconcile(true);
+    assert.ok(sync.topic(row.id).desired_archived_applied_at);
+    assert.equal(
+      h.calls.filter((c) => c.method === "thread/resume").length,
+      before,
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test("live_global_pagination_outage_is_not_retried_each_tick", async () => {
+  const h = await harness();
+  try {
+    const sync = new Sync(h.store, h.client, h.sender, h.config);
+    let calls = 0;
+    const warnings: string[] = [];
+    h.client.on("warning", (text) => warnings.push(text));
+    h.setHandler((method) => {
+      if (method === "thread/list") {
+        calls++;
+        throw Error("paginated_threads is not supported yet");
+      }
+    });
+    await sync.reconcile(true);
+    await sync.reconcile(true);
+    await sync.reconcile(true);
+    assert.equal(calls, 1);
+    assert.equal(warnings.length, 1);
+    assert.equal(h.store.all("SELECT * FROM topics").length, 0);
   } finally {
     await h.close();
   }

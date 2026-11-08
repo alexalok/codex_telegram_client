@@ -52,10 +52,13 @@ test("doctor connects fake daemon and checks forum permissions without posting",
     h.client.close();
     const report = await doctor(h.config, h.client, h.api);
     assert.equal(h.client.connected, true);
-    assert.deepEqual(report, [
-      "Codex daemon connected",
-      "Telegram bot @test_bot has required topic permissions",
-    ]);
+    assert.deepEqual(
+      report.filter((line) => !line.startsWith("Warning:")),
+      [
+        "Codex daemon connected",
+        "Telegram bot @test_bot has required topic permissions",
+      ],
+    );
     assert.deepEqual(
       h.botCalls.map((c) => c.method),
       [
@@ -224,5 +227,28 @@ test("doctor identifies missing and departed allowed users", async () => {
     } finally {
       await h.close();
     }
+  }
+});
+
+test("live_doctor_warns_when_default_cwd_or_allowed_root_is_denied", async () => {
+  const h = await setup();
+  try {
+    h.config.codex.default_cwd = h.config.state.dir;
+    h.config.files.allowed_roots = [h.config.codex.home];
+    const messages = await doctor(h.config, h.client, h.api);
+    assert.ok(
+      messages.some(
+        (line) =>
+          line.includes(h.config.state.dir) && line.includes("denied root"),
+      ),
+    );
+    assert.ok(
+      messages.some(
+        (line) =>
+          line.includes(h.config.codex.home) && line.includes("denied root"),
+      ),
+    );
+  } finally {
+    await h.close();
   }
 });

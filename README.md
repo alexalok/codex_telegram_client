@@ -1,5 +1,9 @@
 # codex_telegram_client
 
+Set `sync.include_cwd_prefixes` to the project directories this group should see.
+An empty list includes unrelated matching threads from the entire account; use
+an explicit prefix for trials and private project groups.
+
 `ctc` connects one Linux account's Codex app-server daemon to one Telegram
 supergroup with Topics. A topic maps to a Codex thread: messages start or steer
 turns, answers stream back, and thread names and archive state synchronize with
@@ -230,3 +234,9 @@ with `npm run protocol:generate` and commit the bindings and VERSION together.
 Runtime warns once if the installed CLI version differs from the generated
 version. Development checks are `npm test`, `npm run build`, and `npm run lint`;
 no live Telegram credentials are used by the test suite.
+
+Archiving a Codex thread deletes its Telegram topic; unarchiving creates a fresh
+topic while retaining its file registry. Closing/reopening a topic has no Codex
+effect. Topic-deletion checks use at most `min(read_batch, topic_probe_batch)`
+name edits per tick (`topic_probe_batch = 5` by default, `0` disables); these
+consume the same edit budget as streaming.

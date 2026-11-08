@@ -24,10 +24,11 @@ unsubscribe_idle_hours = 0          # 0 = keep subscriptions; see §5.5
 [sync]
 reconcile_interval_s = 60
 full_scan_every_ticks = 10          # complete thread/list scans; see §6.6
+topic_probe_batch = 5              # no-op topic-name probes/tick; min with read_batch; 0 disables
 read_batch = 20                     # thread/read calls per tick for existence checks
 backfill = "none"                   # none | all | "7d"
 include_sources = ["appServer", "cli", "vscode"]
-include_cwd_prefixes = []           # empty = all
+include_cwd_prefixes = ["/srv/your-project"] # IMPORTANT: restrict the group; [] mirrors every matching cwd
 mirror_external_turns = true
 archive_on_topic_deleted = true
 

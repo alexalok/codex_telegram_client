@@ -20,13 +20,21 @@ export class RpcError extends Error {
   constructor(
     public readonly code: number,
     message: string,
+    public readonly method: string = "",
   ) {
     super(message);
   }
+  override toString(): string {
+    return this.method
+      ? `RpcError(${this.method}): ${this.message}`
+      : `RpcError: ${this.message}`;
+  }
 }
+export class DeferredRpcError extends RpcError {}
 type Pending = {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
+  method: string;
 };
 type Connection = {
   socket: WebSocket;
@@ -80,6 +88,15 @@ async function checkInstalledVersion(): Promise<string | undefined> {
 export class CodexClient extends EventEmitter<CodexEvents> {
   private connection: Connection | undefined;
   private serial = 0;
+  private deferred = new Map<string, number>();
+  private deferredMethods = new Map<string, string>();
+  private warnedDeferred = new Set<string>();
+  available(threadId = ""): boolean {
+    return (
+      (this.deferred.get("") ?? 0) <= this.now() &&
+      (this.deferred.get(threadId) ?? 0) <= this.now()
+    );
+  }
   private stopped = false;
   private versionCheckStarted = false;
   private readonly startDaemon: () => Promise<void>;
@@ -140,6 +157,9 @@ export class CodexClient extends EventEmitter<CodexEvents> {
   async connect(): Promise<InitializeResponse> {
     if (this.connection) this.cleanup(this.connection);
     this.stopped = false;
+    this.deferred.clear();
+    this.deferredMethods.clear();
+    this.warnedDeferred.clear();
     const socket = new WebSocket(`ws+unix://${this.path}:/`);
     const connection: Connection = {
       socket,
@@ -171,7 +191,9 @@ export class CodexClient extends EventEmitter<CodexEvents> {
         connection.pending.delete(frame.id);
         if (frame.error) {
           const error = frame.error as { code: number; message: string };
-          pending.reject(new RpcError(error.code, error.message));
+          pending.reject(
+            new RpcError(error.code, error.message, pending.method),
+          );
         } else pending.resolve(frame.result);
       }
     });
@@ -251,7 +273,49 @@ export class CodexClient extends EventEmitter<CodexEvents> {
   request(method: string, params: unknown): Promise<unknown> {
     if (!this.connected || !this.connection)
       return Promise.reject(new ConnectionLost());
-    return this.sendRequest(this.connection, method, params);
+    const threadId =
+      typeof params === "object" && params !== null && "threadId" in params
+        ? String(params.threadId)
+        : "";
+    if (
+      !this.available(threadId) &&
+      !["thread/archive", "thread/unarchive", "turn/interrupt"].includes(method)
+    )
+      return Promise.reject(
+        new DeferredRpcError(
+          -32000,
+          "Daemon operation deferred until retry cooldown",
+          method,
+        ),
+      );
+    return this.sendRequest(this.connection, method, params)
+      .then((result) => {
+        if (this.deferredMethods.get(threadId) === method) {
+          this.deferred.delete(threadId);
+          this.deferredMethods.delete(threadId);
+          this.warnedDeferred.delete(threadId);
+        }
+        return result;
+      })
+      .catch((error: unknown) => {
+        if (
+          error instanceof RpcError &&
+          /^(paginated_threads|list_turns) is not supported yet$/.test(
+            error.message,
+          )
+        ) {
+          if (!this.warnedDeferred.has(threadId))
+            this.emit(
+              "warning",
+              `${error} (${threadId || "global"}); retry deferred for five minutes`,
+            );
+          this.warnedDeferred.add(threadId);
+          this.deferredMethods.set(threadId, method);
+          this.deferred.set(threadId, this.now() + 300000);
+          throw new DeferredRpcError(error.code, error.message, method);
+        }
+        throw error;
+      });
   }
   private sendRequest(
     connection: Connection,
@@ -262,7 +326,7 @@ export class CodexClient extends EventEmitter<CodexEvents> {
       return Promise.reject(new ConnectionLost());
     const id = ++this.serial;
     return new Promise((resolve, reject) => {
-      connection.pending.set(id, { resolve, reject });
+      connection.pending.set(id, { resolve, reject, method });
       connection.socket.send(
         JSON.stringify({ jsonrpc: "2.0", id, method, params }),
         (error) => {

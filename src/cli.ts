@@ -66,14 +66,7 @@ async function main(): Promise<void> {
     throw Error("State belongs to a different group; use a separate state.dir");
   store.setState("chat_id", config.telegram.chat_id);
   const me = await sender.api.call<{ id: number }>("getMe");
-  const runtime = new ClientRuntime(
-    store,
-    codex,
-    sender,
-    config,
-    me.id,
-    dirname(path),
-  );
+  const runtime = new ClientRuntime(store, codex, sender, config, me.id, path);
   let stopping = false;
   const stop = async () => {
     if (stopping) return;

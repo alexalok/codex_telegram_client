@@ -9,10 +9,14 @@ export class BotError extends Error {
     super(message);
   }
   get notModified(): boolean {
-    return /not modified|already closed|already reopened/i.test(this.message);
+    return /not[_ ]modified|already closed|already reopened/i.test(
+      this.message,
+    );
   }
   get topicMissing(): boolean {
-    return /message thread not found|TOPIC_DELETED/i.test(this.message);
+    return /message thread not found|TOPIC_DELETED|TOPIC_ID_INVALID/i.test(
+      this.message,
+    );
   }
 }
 export class BotApi {

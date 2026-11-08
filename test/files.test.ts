@@ -262,7 +262,7 @@ test("S13_any_safe_containing_root_can_allow_dot_parent_but_config_deny_wins", a
     const path = join(root, "result.pdf");
     await writeFile(path, "safe");
     h.config.files.allowed_roots = [h.dir, root];
-    const files = new Files(h.store, h.sender, h.config, root);
+    const files = new Files(h.store, h.sender, h.config, path);
     assert.equal(await files.classify(topic, path), null);
     const other = new Files(h.store, h.sender, h.config, join(h.dir, "config"));
     assert.equal(await other.classify(topic, path), path);
@@ -346,7 +346,12 @@ test("S13_home_cwd_denies_ssh_env_state_and_custom_config_without_snapshots", as
     const topic = sync.byThread("home");
     assert.ok(topic);
     const configDir = join(h.dir, "custom-config");
-    const files = new Files(h.store, h.sender, h.config, configDir);
+    const files = new Files(
+      h.store,
+      h.sender,
+      h.config,
+      join(configDir, "config.toml"),
+    );
     for (const directory of [
       join(h.dir, ".ssh"),
       h.config.state.dir,
@@ -373,6 +378,32 @@ test("S13_home_cwd_denies_ssh_env_state_and_custom_config_without_snapshots", as
   } finally {
     home.mock.restore();
     syncBuiltinESMExports();
+    await h.close();
+  }
+});
+
+test("live_config_file_is_denied_but_adjacent_work_folder_is_deliverable", async () => {
+  const h = await harness();
+  try {
+    h.config.state.dir = join(h.dir, "state");
+    h.addThread("a", { cwd: join(h.dir, "work") });
+    await mkdir(join(h.dir, "work"));
+    const path = join(h.dir, "work", "hello.txt");
+    const config = join(h.dir, "config.toml");
+    await writeFile(path, "hello");
+    await writeFile(config, "secret");
+    const sync = new Sync(h.store, h.client, h.sender, h.config);
+    await sync.reconcile(true);
+    const topic = sync.byThread("a");
+    assert.ok(topic);
+    const files = new Files(h.store, h.sender, h.config, config);
+    assert.equal(await files.classify(topic, config), null);
+    assert.equal(
+      await files.transform(topic, "answer", path),
+      "`hello.txt` /get_hello_txt",
+    );
+    assert.equal(h.store.all("SELECT * FROM files").length, 1);
+  } finally {
     await h.close();
   }
 });

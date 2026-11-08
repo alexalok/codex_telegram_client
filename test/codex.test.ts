@@ -8,7 +8,12 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import WebSocket, { WebSocketServer } from "ws";
-import { CodexClient, ConnectionLost, RpcError } from "../src/codex/client.js";
+import {
+  CodexClient,
+  ConnectionLost,
+  DeferredRpcError,
+  RpcError,
+} from "../src/codex/client.js";
 import { VERSION } from "../src/version.js";
 
 type Frame = {
@@ -367,4 +372,50 @@ test("version comparison runs after handshake readiness", async (t) => {
   });
   await c.connect();
   assert.equal(readyDuringCheck, true);
+});
+
+test("live_unsupported_history_errors_cool_down_per_thread_and_log_once_per_episode", async (t) => {
+  let now = 0;
+  let failed = true;
+  const s = await server(t, (frame, peer) => {
+    if (frame.method === "thread/resume")
+      peer.send(
+        JSON.stringify(
+          failed
+            ? {
+                id: frame.id,
+                error: {
+                  code: -32600,
+                  message: "list_turns is not supported yet",
+                },
+              }
+            : { id: frame.id, result: { thread: { id: "a" } } },
+        ),
+      );
+    if (frame.method === "thread/archive")
+      peer.send(JSON.stringify({ id: frame.id, result: {} }));
+  });
+  const c = client(t, s.path, { now: () => now });
+  const warnings: string[] = [];
+  c.on("warning", (s) => warnings.push(s));
+  await c.connect();
+  await assert.rejects(c.resume("a"), DeferredRpcError);
+  assert.equal(c.available("a"), false);
+  assert.equal(c.available("b"), true);
+  await assert.rejects(c.resume("a"), DeferredRpcError);
+  assert.equal(s.frames.filter((f) => f.method === "thread/resume").length, 1);
+  await c.call("thread/archive", { threadId: "a" });
+  now = 300001;
+  await assert.rejects(c.resume("a"), DeferredRpcError);
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0] ?? "", /thread\/resume/);
+  now = 600002;
+  failed = false;
+  await c.resume("a");
+  assert.equal(c.available("a"), true);
+  failed = true;
+  await assert.rejects(c.resume("a"), DeferredRpcError);
+  assert.equal(warnings.length, 2);
+  await c.connect();
+  assert.equal(c.available("a"), true);
 });
