@@ -102,18 +102,45 @@ identifier `gpt-4o-transcribe`. The Realtime transcription WebSocket
 - Node 24.21 on the host (`node:sqlite` available).
 
 
-## Used but not yet exercised
+## Generated types relied upon (0.164.0)
 
-- `serverRequest/resolved` notification: present in the notification list; semantics
-  (which side resolved, whether it fires for requests answered by another client)
-  not yet observed.
-- Delivery scope of `thread/started`, `thread/archived`, `thread/name/updated`,
-  `thread/status/changed`: not yet established whether they are broadcast to every
-  connection or only to connections subscribed to the thread.
-- Whether a thread created by `thread/start` without any turn appears in `thread/list`.
-- Whether `clientUserMessageId` from `turn/start` is echoed on the `userMessage` item.
-- Whether pending server requests are re-issued to a new connection on `thread/resume`.
-- What `initialize` returns (server version or capabilities).
+- `MessagePhase = "commentary" | "partial_answer" | "final_answer"`; the `agentMessage`
+  item has `phase: MessagePhase | null` and the type's doc comment says providers do
+  not emit it consistently and `null` must be read as "unknown". `ItemStartedNotification`
+  carries the full item, so a provider-set phase is visible at `item/started`.
+- `QueuedSubmission = { id, input: UserInput[], clientUserMessageId }` is what
+  `thread/queue/list` returns; `thread/queue/changed { threadId }` is the notification.
+- `ToolRequestUserInputQuestion = { id, header, question, isOther, isSecret, options | null }`.
+- `userMessage` item: `{ id, clientId: string | null, content: UserInput[] }`.
+- `SkillsListParams = { cwds?: string[], forceReload?: boolean }`.
 
-Each is listed against the work item in the technical task that verifies it.
+## Unverified assumptions, by work item
 
+Each item is confirmed by the §15 work item named, before code that depends on it
+is written; a failed assumption updates the technical task first.
+
+- §15.2: delivery scope of `thread/started`, `thread/archived`, `thread/name/updated`,
+  `thread/status/changed` (every connection, or subscribed connections only).
+- §15.2: `thread/resume` on an already loaded thread is side-effect free.
+- §15.2: whether a subscription pins a thread in memory (decides whether
+  `codex.unsubscribe_idle_hours` is ever worth enabling).
+- §15.2: what `initialize` returns (server version, capabilities).
+- §15.2: `serverRequest/resolved` semantics (which side resolved; whether it fires
+  for requests answered by another client).
+- §15.5: whether a thread created by `thread/start` with no turn appears in `thread/list`.
+- §15.5: whether the daemon auto-names app-server threads (emits
+  `thread/name/updated`) and whether an explicit `thread/name/set` suppresses that.
+- §15.5: whether archive, unarchive and rename advance `recencyAt` (sets the
+  default for `sync.full_scan_every_ticks`).
+- §15.5: whether a bot receives its own `forum_topic_*` service messages.
+- §15.6: whether `clientUserMessageId` from `turn/start` is echoed as `userMessage.clientId`.
+- §15.6: whether `turn/steer` accepts `clientUserMessageId`.
+- §15.6: whether `thread/queue/list` shows submissions until they start.
+- §15.6: whether the app includes `$skill` in the `text` item alongside the `skill` input.
+- §15.7: which phases the default models emit; whether `null` and phased agent
+  messages mix within one turn; how the app presents `partial_answer`.
+- §15.8: the directory where Codex stores generated images.
+- §15.9: whether open server requests are re-issued to a new connection on
+  `thread/resume`.
+- §15.11: `thread/settings/update` is accepted outside a running turn.
+- §15.11: app rendering of `text_elements` spans (not a requirement, informational).
