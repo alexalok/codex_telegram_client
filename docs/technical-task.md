@@ -527,7 +527,13 @@ before the turn starts. On failure the error is posted and no turn starts.
 8.3 Codex-native paths, deferred. `localAudio` sends audio to the model (no text to
 show or correct; depends on model and gateway audio support). `thread/realtime/*`
 is a conversation session producing model output. Neither is a transcription
-facility; neither is implemented. §15.13 re-checks per Codex release.
+facility used by this client; neither is implemented. §15.13 re-checks per Codex release.
+The 2026-11-08 check of Codex 0.164.0 generated requests, installed CLI/binary,
+and official App Server documentation established no supported standalone
+transcription RPC. Audio inputs, realtime transcript notifications, and internal
+transcription-model strings do not establish that contract. OpenAI's separate
+Audio and Realtime transcription APIs do not change this daemon finding; retain
+the HTTP path in §8.1. See the §15.13 evidence and links in protocol-notes.md.
 
 ## 9. Output: notifications → Telegram
 

@@ -281,3 +281,25 @@ precondition, interrupt, then steer after completion; archive in cleanup.
 - Wrong precondition while active: code -32600,
   `expected active turn id `<requested>` but found `<active>``.
   The returned active ID is used for another steer, never a new turn.
+
+## §15.13 native transcription recheck (2026-11-08, Codex 0.164.0)
+
+Documentation-only inspection: `codex --version`, `codex app-server --help`,
+`src/codex/generated/ClientRequest.ts`, `v2/UserInput.ts`, and
+`ServerNotification.ts`. The generated client request union contains no
+standalone transcription method. User input supports `audio`/`localAudio`;
+server notifications include realtime transcript and output-audio events.
+`strings` on the installed executable contains `gpt-4o-mini-transcribe` and
+`thread/realtime/start`/`appendAudio`; these literals establish internal audio
+code, not a supported transcript-only client RPC or its contract.
+
+The official [App Server reference](https://learn.chatgpt.com/docs/app-server)
+was checked and documents no standalone transcription RPC. The separate
+[Audio API file transcription guide](https://developers.openai.com/api/docs/guides/speech-to-text)
+documents `/v1/audio/transcriptions`; OpenAI also documents
+[Realtime transcription](https://developers.openai.com/api/docs/guides/realtime-transcription).
+Those provider APIs must not be confused with Codex `thread/realtime/*` sessions.
+No supported standalone daemon transcription facility was established for this
+installed build. Keep §8's HTTP transcription path; no native audio implementation
+or billable audio probe was added. This is a bounded documentation finding,
+not proof that unpublished/internal facilities cannot exist; recheck on upgrades.
