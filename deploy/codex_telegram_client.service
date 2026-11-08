@@ -1,0 +1,15 @@
+[Unit]
+Description=Telegram client for the account Codex daemon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/ctc
+EnvironmentFile=%h/.config/codex_telegram_client/environment
+Restart=on-failure
+RestartSec=5
+UMask=0077
+
+[Install]
+WantedBy=default.target

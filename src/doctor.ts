@@ -1,0 +1,56 @@
+import type { CodexClient } from "./codex/client.js";
+import type { Config } from "./config/index.js";
+import type { BotApi } from "./telegram/api.js";
+import { Voice } from "./voice/index.js";
+export async function doctor(
+  config: Config,
+  codex: CodexClient,
+  api: BotApi,
+): Promise<string[]> {
+  const messages: string[] = [];
+  if (!codex.connected) await codex.connect();
+  messages.push("Codex daemon connected");
+  const me = await api.call<{ id: number; username?: string }>("getMe");
+  const chat = await api.call<{ is_forum?: boolean; type: string }>("getChat");
+  if (chat.type !== "supergroup" || !chat.is_forum)
+    throw Error("telegram.chat_id must be a supergroup with Topics enabled");
+  const member = await api.call<{
+    status: string;
+    can_manage_topics?: boolean;
+    can_delete_messages?: boolean;
+  }>("getChatMember", { user_id: me.id });
+  if (
+    member.status !== "administrator" ||
+    !member.can_manage_topics ||
+    !member.can_delete_messages
+  )
+    throw Error(
+      "Bot needs administrator rights: can_manage_topics and can_delete_messages",
+    );
+  messages.push(
+    `Telegram bot @${me.username ?? me.id} has required topic permissions`,
+  );
+  for (const userId of config.telegram.allowed_user_ids) {
+    const user = await api.call<{ is_anonymous?: boolean }>("getChatMember", {
+      user_id: userId,
+    });
+    if (user.is_anonymous)
+      messages.push(
+        `Warning: allowed user ${userId} posts anonymously; those messages are ignored`,
+      );
+  }
+  const configured = Object.values(config.telegram.icons).filter(Boolean);
+  if (configured.length) {
+    const icons = await api.call<{ custom_emoji_id: string }[]>(
+      "getForumTopicIconStickers",
+    );
+    for (const id of configured)
+      if (!icons.some((icon) => icon.custom_emoji_id === id))
+        throw Error(`Unknown forum icon ${id}`);
+  }
+  if (config.voice.enabled) {
+    await new Voice(config.voice).doctor();
+    messages.push("Voice endpoint accepts a one-second silent WAV");
+  }
+  return messages;
+}

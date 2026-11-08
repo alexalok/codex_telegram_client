@@ -1,0 +1,50 @@
+[telegram]
+token_env = "CTC_TELEGRAM_TOKEN"
+chat_id = -1001234567890
+allowed_user_ids = [12345678]
+progress = "compact"                # off | compact
+progress_keep = "collapse"          # delete | collapse
+stream_edit_interval_ms = 1500      # floor; actual interval derives from edits_per_minute
+group_messages_per_minute = 18
+edits_per_minute = 60
+presence_per_minute = 60
+reactions = true
+typing = true
+
+[telegram.icons]                    # custom emoji ids; empty = no icon changes
+idle = ""
+running = ""
+waiting = ""
+
+[codex]
+socket = ""                         # default: $CODEX_HOME/app-server-control/app-server-control.sock
+default_cwd = ""                    # default: $HOME
+unsubscribe_idle_hours = 0          # 0 = keep subscriptions; see §5.5
+
+[sync]
+reconcile_interval_s = 60
+full_scan_every_ticks = 10          # complete thread/list scans; see §6.6
+read_batch = 20                     # thread/read calls per tick for existence checks
+backfill = "none"                   # none | all | "7d"
+include_sources = ["appServer", "cli", "vscode"]
+include_cwd_prefixes = []           # empty = all
+mirror_external_turns = true
+archive_on_topic_deleted = true
+
+[turns]
+busy_policy = "steer"               # steer | queue
+retry_uncertain = false             # auto re-send after a connection loss; see §7.8 and D8
+
+[voice]
+enabled = true
+base_url = "http://127.0.0.1:10101/v1"
+api_key_env = "CTC_VOICE_API_KEY"
+model = "gpt-4o-transcribe"
+language = ""
+
+[files]
+snapshot_max_bytes = 52428800
+allowed_roots = []                  # in addition to thread cwd and /tmp; deny list wins; see §9.6
+
+[state]
+dir = "~/.local/state/codex_telegram_client"
