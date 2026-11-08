@@ -112,6 +112,10 @@ identifier `gpt-4o-transcribe`. The Realtime transcription WebSocket
   `thread/queue/list` returns; `thread/queue/changed { threadId }` is the notification.
 - `ToolRequestUserInputQuestion = { id, header, question, isOther, isSecret, options | null }`.
 - `userMessage` item: `{ id, clientId: string | null, content: UserInput[] }`.
+- `ThreadListParams` has `modelProviders` ("when present but empty, includes all
+  providers"), `sourceKinds` ("omitted or empty defaults to interactive sources"),
+  `sortKey: "created_at" | "updated_at" | "recency_at" | "section_position"`,
+  `sortDirection`, `archived`, `cwd`, `limit`, `cursor`.
 - `SkillsListParams = { cwds?: string[], forceReload?: boolean }`.
 
 ## Unverified assumptions, by work item
@@ -132,13 +136,20 @@ is written; a failed assumption updates the technical task first.
   `thread/name/updated`) and whether an explicit `thread/name/set` suppresses that.
 - §15.5: whether archive, unarchive and rename advance `recencyAt` (sets the
   default for `sync.full_scan_every_ticks`).
+- §15.5: what `thread/list` returns when `modelProviders` / `sourceKinds` are omitted
+  (the generated doc says an empty `modelProviders` means all providers and omitted
+  `sourceKinds` means "interactive sources"; the client passes both explicitly).
 - §15.5: whether a bot receives its own `forum_topic_*` service messages.
 - §15.6: whether `clientUserMessageId` from `turn/start` is echoed as `userMessage.clientId`.
+- §15.6: whether the `userMessage` item is recorded in history before the
+  `turn/start` / `turn/steer` / `thread/queue/add` response is sent (gates
+  `turns.retry_uncertain`).
 - §15.6: whether `turn/steer` accepts `clientUserMessageId`.
 - §15.6: whether `thread/queue/list` shows submissions until they start.
 - §15.6: whether the app includes `$skill` in the `text` item alongside the `skill` input.
 - §15.7: which phases the default models emit; whether `null` and phased agent
-  messages mix within one turn; how the app presents `partial_answer`.
+  messages mix within one turn; whether an answer can span several trailing
+  `partial_answer` items; how the app presents `partial_answer`.
 - §15.8: the directory where Codex stores generated images.
 - §15.9: whether open server requests are re-issued to a new connection on
   `thread/resume`.
