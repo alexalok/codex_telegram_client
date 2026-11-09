@@ -908,13 +908,20 @@ export class Outputs {
               ).message_id
             : undefined);
         if (progressId !== undefined && progressId !== null) {
-          if (this.config.telegram.progress_keep === "delete")
-            await this.sender.action(
-              "deleteMessage",
-              { message_id: progressId },
-              3,
-            );
-          else
+          if (this.config.telegram.progress_keep === "delete") {
+            try {
+              await this.sender.action(
+                "deleteMessage",
+                { message_id: progressId },
+                3,
+              );
+            } catch (error) {
+              console.error(
+                "Progress deletion failed",
+                this.redact(String(error)),
+              );
+            }
+          } else
             await this.sender.edit(
               topic.id,
               progressId,

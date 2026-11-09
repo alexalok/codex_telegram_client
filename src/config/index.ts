@@ -135,7 +135,7 @@ export function loadConfig(
       chat_id: chat,
       allowed_user_ids: users as number[],
       progress: choice("telegram", "progress", "compact", ["compact", "off"]),
-      progress_keep: choice("telegram", "progress_keep", "collapse", [
+      progress_keep: choice("telegram", "progress_keep", "delete", [
         "collapse",
         "delete",
       ]),

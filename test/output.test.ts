@@ -770,6 +770,7 @@ test("Telegram clientId arriving before the start RPC response corrects ownershi
 
 test("Progress keeps only eight actions, throttles streaming, and collapses after completion", async () => {
   const h = await setup("compact");
+  h.config.telegram.progress_keep = "collapse";
   try {
     h.config.telegram.stream_edit_interval_ms = 1;
     h.config.telegram.edits_per_minute = 60000;
@@ -1079,6 +1080,7 @@ test("review3_terminal_error_is_not_repeated_and_model_reroute_is_visible", asyn
 
 test("review3_failed_media_does_not_fail_text_or_prevent_progress_collapse", async () => {
   const h = await setup("compact");
+  h.config.telegram.progress_keep = "collapse";
   try {
     const topic = h.topic();
     const files = new Files(h.store, h.sender, h.config);
@@ -1119,6 +1121,7 @@ test("review3_failed_media_does_not_fail_text_or_prevent_progress_collapse", asy
 
 test("live_null_started_waits_for_completed_phase_and_restores_nonanswer_progress", async () => {
   const h = await setup("compact");
+  h.config.telegram.progress_keep = "collapse";
   try {
     h.topic();
     h.config.telegram.stream_edit_interval_ms = 1;
@@ -1224,6 +1227,7 @@ test("live_null_started_waits_for_completed_phase_and_restores_nonanswer_progres
 
 test("live_completed_nonnull_promotes_fallback_and_null_answers_never_collapse_into_progress", async () => {
   const h = await setup("compact");
+  h.config.telegram.progress_keep = "collapse";
   try {
     h.topic();
     await h.emit("turn/started", {
@@ -1397,6 +1401,7 @@ test("live_progress_respects_external_mirroring_and_starts_after_local_client_id
 
 test("live_reasoning_progress_is_not_prefixed_with_unknown_answer_delta", async () => {
   const h = await setup("compact");
+  h.config.telegram.progress_keep = "collapse";
   try {
     h.topic();
     await h.emit("turn/started", {
@@ -1433,6 +1438,60 @@ test("live_reasoning_progress_is_not_prefixed_with_unknown_answer_delta", async 
       turn: turn("reason", [agent("answer", "Answer text", null)]),
     });
     assert.equal(h.botCalls.at(-1)?.params.text, "Checking details");
+  } finally {
+    await h.close();
+  }
+});
+
+test("live_progress_deletes_by_default_and_delete_failure_does_not_fail_finalization", async () => {
+  const h = await setup("compact");
+  try {
+    assert.equal(h.config.telegram.progress_keep, "delete");
+    h.topic();
+    for (const [i, failure] of [
+      null,
+      "Bad Request: message to delete not found",
+      "Bad Request: message can't be deleted",
+    ].entries()) {
+      const id = `delete-${i}`;
+      await h.emit("turn/started", {
+        threadId: "thread",
+        turn: turn(id, [], false),
+      });
+      const progressId = h.store.get(
+        "SELECT progress_message_id FROM turns WHERE turn_id=?",
+        id,
+      )?.progress_message_id;
+      assert.ok(progressId);
+      h.setBotHandler((method) => {
+        if (method === "deleteMessage" && failure) throw Error(failure);
+      });
+      await h.emit("turn/completed", {
+        threadId: "thread",
+        turn: turn(id, [agent(`answer-${i}`, "Final answer")]),
+      });
+      assert.ok(
+        h.botCalls.some(
+          (c) =>
+            c.method === "deleteMessage" && c.params.message_id === progressId,
+        ),
+      );
+      assert.equal(
+        h.store.get("SELECT finalize_pending FROM turns WHERE turn_id=?", id)
+          ?.finalize_pending,
+        0,
+      );
+      assert.ok(
+        h.store.get(
+          "SELECT finalized_at FROM rendered_items WHERE item_id=?",
+          `answer-${i}`,
+        )?.finalized_at,
+      );
+      assert.equal(
+        h.store.get("SELECT last_activity_at FROM topics")?.last_activity_at,
+        100000,
+      );
+    }
   } finally {
     await h.close();
   }

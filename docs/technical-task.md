@@ -608,8 +608,8 @@ text.
 9.4 Progress. Per `telegram.progress`: `off` (final answers only) or `compact`
 (default): one progress message per turn, lane 3, holding the latest commentary
 or reasoning headline and the last 8 actions in an expandable blockquote; on
-`turn/completed` deleted (`progress_keep = "delete"`) or collapsed to one line
-(`"collapse"`, default).
+`turn/completed` deleted (`progress_keep = "delete"`, default) or collapsed to one line
+(`"collapse"`). A failed progress deletion is logged and does not fail turn finalization.
 
 9.5 Turn end and errors. Non-completed `turn/completed` statuses post one line.
 Thread-scoped `error` notifications are posted with tokens redacted. `model/rerouted`
@@ -803,7 +803,7 @@ token_env = "CTC_TELEGRAM_TOKEN"
 chat_id = -1001234567890
 allowed_user_ids = [12345678]
 progress = "compact"                # off | compact
-progress_keep = "collapse"          # delete | collapse
+progress_keep = "delete"            # delete (default) | collapse
 stream_edit_interval_ms = 1500      # floor; actual interval derives from edits_per_minute
 group_messages_per_minute = 18
 edits_per_minute = 60
