@@ -487,7 +487,7 @@ test("S15_command_card_preserves_reason_command_and_proposed_rule_with_clear_dec
     const requests = new Requests(h.store, h.client, h.sender, sync, h.config);
     const amendment = {
       acceptWithExecpolicyAmendment: {
-        execpolicy_amendment: ["curl", "<host>"],
+        execpolicy_amendment: ["curl", "a b", "<host>"],
       },
     };
     await requests.handle({
@@ -498,8 +498,9 @@ test("S15_command_card_preserves_reason_command_and_proposed_rule_with_clear_dec
         turnId: "t",
         itemId: "cmd",
         reason: "Fetch <data> & inspect",
+        cwd: "/tmp/<work>",
         command: "curl <host> && echo ok",
-        proposedExecpolicyAmendment: ["curl", "<host>"],
+        proposedExecpolicyAmendment: ["ignored"],
         availableDecisions: ["accept", amendment, "cancel"],
       },
     } as unknown as ServerRequest);
@@ -508,7 +509,7 @@ test("S15_command_card_preserves_reason_command_and_proposed_rule_with_clear_dec
     assert.equal(card.parse_mode, "HTML");
     assert.equal(
       card.text,
-      "Approval requested\nFetch &lt;data&gt; &amp; inspect\n<code>curl &lt;host&gt; &amp;&amp; echo ok</code>\nProposed rule: allow commands starting with <code>curl &lt;host&gt;</code>",
+      "Approval requested\nFetch &lt;data&gt; &amp; inspect\n<code>curl &lt;host&gt; &amp;&amp; echo ok</code>\nCwd: <code>/tmp/&lt;work&gt;</code>\nProposed rule: allow commands starting with <code>curl &quot;a b&quot; &lt;host&gt;</code>",
     );
     const buttons = (
       card.reply_markup as { inline_keyboard: { text: string }[][] }
@@ -518,6 +519,34 @@ test("S15_command_card_preserves_reason_command_and_proposed_rule_with_clear_dec
       ["Approve once", "Approve, remember prefix", "No, stop turn"],
     );
     assert.ok(buttons.every((b) => b.text.length <= 30));
+    for (const [index, context] of [
+      null,
+      { host: "<example.org>", protocol: "https" },
+    ].entries()) {
+      await requests.handle({
+        id: 91 + index,
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "a",
+          turnId: "t",
+          itemId: `network-${index}`,
+          command: null,
+          networkApprovalContext: context,
+          proposedExecpolicyAmendment: ["fallback", "two words"],
+        },
+      } as unknown as ServerRequest);
+      const text = String(
+        h.botCalls.findLast((c) => c.method === "sendMessage")?.params.text,
+      );
+      assert.ok(
+        text.includes(
+          context
+            ? "Network host: <code>&lt;example.org&gt;</code>"
+            : "Review requested permissions or changes in Codex",
+        ),
+      );
+      assert.ok(text.includes("fallback &quot;two words&quot;"));
+    }
   } finally {
     await h.close();
   }

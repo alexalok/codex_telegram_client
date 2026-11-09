@@ -20,6 +20,7 @@ waiting = ""
 socket = ""                         # default: $CODEX_HOME/app-server-control/app-server-control.sock
 default_cwd = ""                    # default: $HOME
 unsubscribe_idle_hours = 0          # 0 = keep subscriptions; see §5.5
+# Applies to every mapped thread (including app/CLI) while this client resumes it.
 # approvals_reviewer = "user"        # user | auto_review | guardian_subagent; unset = daemon default
 
 [sync]

@@ -168,12 +168,15 @@ that might compete with a running client or before backing up state.
 ## Defaults and operational limits
 
 The [example configuration](config.example.toml) lists every option. Defaults
-include compact progress, collapsed completed progress, reactions and typing,
+include compact progress deleted on completion, reactions and typing,
 a 1.5-second minimum streaming edit interval, and separate per-minute budgets
 of 18 sends, 60 edits, and 60 presence operations for the whole group. The actual
 edit interval increases with concurrent editable messages. A Telegram 429 pauses
 the shared queue for `retry_after`; these budgets are configurable assumptions,
 not measured guarantees about Telegram's limits.
+
+If the daemon defaults to `auto_review`, set `[codex] approvals_reviewer = "user"`
+to receive approval requests in Telegram.
 
 Reconciliation runs every 60 seconds, with a complete scan every 10 ticks and 20
 existence reads per tick. Default discovery includes `appServer`, `cli`, and

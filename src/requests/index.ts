@@ -34,15 +34,45 @@ interface Choice {
   answer?: string;
   number?: number;
 }
-function commandApprovalHtml(p: CommandExecutionRequestApprovalParams): string {
+function commandApprovalHtml(
+  p: CommandExecutionRequestApprovalParams & {
+    availableDecisions?: CommandExecutionApprovalDecision[];
+  },
+): string {
   const parts = [{ text: "Approval requested", code: false }];
   if (p.reason) parts.push({ text: `\n${p.reason}`, code: false });
   if (p.command)
     parts.push({ text: "\n", code: false }, { text: p.command, code: true });
-  if (p.proposedExecpolicyAmendment)
+  else if (p.networkApprovalContext)
+    parts.push(
+      { text: "\nNetwork host: ", code: false },
+      { text: p.networkApprovalContext.host, code: true },
+    );
+  else
+    parts.push({
+      text: "\nReview requested permissions or changes in Codex",
+      code: false,
+    });
+  if (p.cwd)
+    parts.push({ text: "\nCwd: ", code: false }, { text: p.cwd, code: true });
+  const decision = p.availableDecisions?.find(
+    (d) => typeof d === "object" && "acceptWithExecpolicyAmendment" in d,
+  );
+  const prefix =
+    decision &&
+    typeof decision === "object" &&
+    "acceptWithExecpolicyAmendment" in decision
+      ? decision.acceptWithExecpolicyAmendment.execpolicy_amendment
+      : p.proposedExecpolicyAmendment;
+  if (prefix)
     parts.push(
       { text: "\nProposed rule: allow commands starting with ", code: false },
-      { text: p.proposedExecpolicyAmendment.join(" "), code: true },
+      {
+        text: prefix
+          .map((token) => (/\s/.test(token) ? JSON.stringify(token) : token))
+          .join(" "),
+        code: true,
+      },
     );
   let remaining = 4096;
   return parts

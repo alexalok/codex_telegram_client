@@ -199,17 +199,22 @@ export class Sync {
           (tombstone.orphaned_at ?? 0)
       )
         return;
+      const telegramOrigin =
+        !!tombstone &&
+        (tombstone.opener_input_id !== null ||
+          tombstone.name_source === "user");
       if (
-        thread.ephemeral ||
-        thread.parentThreadId ||
-        !this.config.sync.include_sources.includes(
-          typeof thread.source === "string" ? thread.source : "unknown",
-        ) ||
-        (this.config.sync.include_cwd_prefixes.length &&
-          !this.config.sync.include_cwd_prefixes.some((root) => {
-            const p = relative(root, thread.cwd);
-            return !p.startsWith("..") && !p.startsWith("/");
-          }))
+        !telegramOrigin &&
+        (thread.ephemeral ||
+          thread.parentThreadId ||
+          !this.config.sync.include_sources.includes(
+            typeof thread.source === "string" ? thread.source : "unknown",
+          ) ||
+          (this.config.sync.include_cwd_prefixes.length &&
+            !this.config.sync.include_cwd_prefixes.some((root) => {
+              const p = relative(root, thread.cwd);
+              return !p.startsWith("..") && !p.startsWith("/");
+            })))
       )
         return;
       const turns = await this.codex.call("thread/turns/list", {
@@ -222,9 +227,11 @@ export class Sync {
         ...turns.data.map((t) => (t.completedAt ?? 0) * 1000),
       );
       const inserted = this.store.run(
-        "INSERT INTO topics(thread_id,create_state,cwd,name_source,tg_name,codex_name,last_activity_at,created_at,updated_at) VALUES (?,'creating_topic',?,'codex',?,?,?,?,?)",
+        "INSERT INTO topics(thread_id,create_state,cwd,name_source,opener_input_id,opener_deleted,tg_name,codex_name,last_activity_at,created_at,updated_at) VALUES (?,'creating_topic',?,?,?,1,?,?,?,?,?)",
         thread.id,
         thread.cwd,
+        tombstone?.name_source ?? "codex",
+        tombstone?.opener_input_id ?? null,
         thread.name || thread.preview.slice(0, 40) || "New chat",
         thread.name,
         tombstone?.last_activity_at ?? latest,

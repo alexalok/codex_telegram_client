@@ -326,8 +326,9 @@ replied-to message ID in that field).
 
 - `mapThread(thread)` is the single entry point for giving an unmapped thread a
   topic. Preconditions: not ephemeral, no `parentThreadId`, passes `sync.include_*`
-  (a `former_thread_id` match bypasses the filters, since the group already had
-  it). It inserts `(thread_id, creating_topic)`, calls `createForumTopic` through a
+  unless the matched tombstone originated in Telegram (`opener_input_id IS NOT NULL`
+  or `name_source = 'user'`). Only those tombstones bypass the scope filters;
+  app/CLI tombstones, including manually orphaned ones, remain scope-filtered. It inserts `(thread_id, creating_topic)`, calls `createForumTopic` through a
   `sends` row named from `thread.name` or the first 40 characters of `preview` (≤ 128),
   sets `ready` with `last_activity_at` = the previous tombstone's watermark when
   recreating, otherwise the thread's latest completion (so first mapping replays
@@ -372,10 +373,11 @@ passes explicit filters: `modelProviders: []` (all providers, so threads recorde
 under a previous provider configuration are not invisible), `sourceKinds` set to
 **every** value of the generated `ThreadSourceKind` union (omitting it would hide
 non-interactive kinds, and a narrowed `sync.include_sources` must not hide threads
-mapped earlier or recreated former threads), `sortKey: "recency_at"`,
+mapped earlier or eligible Telegram-originated recreations), `sortKey: "recency_at"`,
 `sortDirection: "desc"`, `limit: 100`. `sync.include_sources` and
 `sync.include_cwd_prefixes` are applied in exactly one place: `mapThread`'s
-preconditions.
+preconditions, including recreated app/CLI threads. Only tombstones with
+`opener_input_id IS NOT NULL` or `name_source = 'user'` bypass those filters.
 
 1. Finish intents: rows in `creating_topic` (retry per §6.3 within the `sends`
    attempt limit), inputs in `assembling` (resume assembly), rows with
@@ -731,7 +733,8 @@ fail). Scenario 17 covers both sides of the send/commit window.
 
 9.9 Approvals and questions. Optional `codex.approvals_reviewer` is passed as
 `approvalsReviewer` on thread start and resume; unset preserves the daemon default.
-Set `"user"` to route approval requests to the client instead of automatic review.
+This applies to every mapped thread, including app/CLI threads, for as long as
+this client resumes them. Set `"user"` to route approval requests to the client instead of automatic review.
 Each server request is stored in `server_requests`
 with a local short id for callback data (`a:<local_id>:<n>`). Rendering and
 responses are method-specific adapters over the generated types:
@@ -827,6 +830,7 @@ waiting = ""
 socket = ""                         # default: $CODEX_HOME/app-server-control/app-server-control.sock
 default_cwd = ""                    # default: $HOME
 unsubscribe_idle_hours = 0          # 0 = keep subscriptions; see §5.5
+# Applies to every mapped thread (including app/CLI) while this client resumes it.
 # approvals_reviewer = "user"        # user | auto_review | guardian_subagent; unset = daemon default
 
 [sync]

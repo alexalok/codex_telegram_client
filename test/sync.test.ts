@@ -184,6 +184,20 @@ test("S25_tombstone_recreation_respects_cwd_scope_in_discovery_and_unarchive", a
     h.store.run(
       "UPDATE topics SET orphan_cause='manual: trial cwd filter',orphaned_at=0 WHERE former_thread_id='outside'",
     );
+    for (const id of ["general", "manual"]) {
+      h.addThread(id, { cwd: "/outside" });
+      await sync.mapThread(h.threads.get(id)!);
+      h.store.run(
+        "UPDATE topics SET name_source=?,opener_input_id=? WHERE thread_id=?",
+        id === "manual" ? "user" : "codex",
+        id === "general" ? 42 : null,
+        id,
+      );
+      await sync.daemon({
+        method: "thread/archived",
+        params: { threadId: id },
+      });
+    }
     h.config.sync.include_cwd_prefixes = ["/tmp/ctc-trial"];
     await sync.reconcile(true);
     assert.equal(sync.byThread("outside"), undefined);
@@ -193,10 +207,22 @@ test("S25_tombstone_recreation_respects_cwd_scope_in_discovery_and_unarchive", a
       params: { threadId: "outside" },
     });
     assert.equal(sync.byThread("outside"), undefined);
-    assert.equal(h.store.all("SELECT * FROM topics").length, 3);
+    for (const id of ["general", "manual"]) {
+      assert.ok(sync.byThread(id));
+      await sync.daemon({
+        method: "thread/archived",
+        params: { threadId: id },
+      });
+      await sync.daemon({
+        method: "thread/unarchived",
+        params: { threadId: id },
+      });
+      assert.ok(sync.byThread(id));
+    }
+    assert.equal(h.store.all("SELECT * FROM topics").length, 9);
     assert.equal(
       h.botCalls.filter((c) => c.method === "createForumTopic").length,
-      3,
+      9,
     );
   } finally {
     await h.close();
