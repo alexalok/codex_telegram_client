@@ -167,6 +167,41 @@ test("S23_orphan_tombstone_blocks_old_discovery_and_recreates_on_unarchive", asy
     await h.close();
   }
 });
+test("S25_tombstone_recreation_respects_cwd_scope_in_discovery_and_unarchive", async () => {
+  const h = await harness();
+  try {
+    const sync = new Sync(h.store, h.client, h.sender, h.config);
+    h.addThread("outside", { cwd: "/home/codex/sources/cc-connect" });
+    h.addThread("inside", { cwd: "/tmp/ctc-trial/work" });
+    await sync.reconcile(true);
+    for (const id of ["outside", "inside"]) {
+      await sync.daemon({
+        method: "thread/archived",
+        params: { threadId: id },
+      });
+      assert.equal(sync.byThread(id), undefined);
+    }
+    h.store.run(
+      "UPDATE topics SET orphan_cause='manual: trial cwd filter',orphaned_at=0 WHERE former_thread_id='outside'",
+    );
+    h.config.sync.include_cwd_prefixes = ["/tmp/ctc-trial"];
+    await sync.reconcile(true);
+    assert.equal(sync.byThread("outside"), undefined);
+    assert.ok(sync.byThread("inside"));
+    await sync.daemon({
+      method: "thread/unarchived",
+      params: { threadId: "outside" },
+    });
+    assert.equal(sync.byThread("outside"), undefined);
+    assert.equal(h.store.all("SELECT * FROM topics").length, 3);
+    assert.equal(
+      h.botCalls.filter((c) => c.method === "createForumTopic").length,
+      3,
+    );
+  } finally {
+    await h.close();
+  }
+});
 test("review2_failed_intent_does_not_block_other_topics_or_absence_orphan", async () => {
   const h = await harness();
   try {

@@ -195,17 +195,16 @@ export class Sync {
       )
         return;
       if (
-        !tombstone &&
-        (thread.ephemeral ||
-          thread.parentThreadId ||
-          !this.config.sync.include_sources.includes(
-            typeof thread.source === "string" ? thread.source : "unknown",
-          ) ||
-          (this.config.sync.include_cwd_prefixes.length &&
-            !this.config.sync.include_cwd_prefixes.some((root) => {
-              const p = relative(root, thread.cwd);
-              return !p.startsWith("..") && !p.startsWith("/");
-            })))
+        thread.ephemeral ||
+        thread.parentThreadId ||
+        !this.config.sync.include_sources.includes(
+          typeof thread.source === "string" ? thread.source : "unknown",
+        ) ||
+        (this.config.sync.include_cwd_prefixes.length &&
+          !this.config.sync.include_cwd_prefixes.some((root) => {
+            const p = relative(root, thread.cwd);
+            return !p.startsWith("..") && !p.startsWith("/");
+          }))
       )
         return;
       const turns = await this.codex.call("thread/turns/list", {
