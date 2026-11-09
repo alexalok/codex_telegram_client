@@ -734,8 +734,12 @@ fail). Scenario 17 covers both sides of the send/commit window.
 Set `"user"` to route approval requests to the client instead of automatic review.
 Each server request is stored in `server_requests`
 with a local short id for callback data (`a:<local_id>:<n>`). Rendering and
-responses are method-specific adapters over the generated types: command and
-file approvals offer the decisions their response type allows (approve once,
+responses are method-specific adapters over the generated types:
+command approval buttons mirror `availableDecisions` exactly (Codex 0.164 may omit
+`decline`); `cancel` is labeled "No, stop turn" and an execpolicy amendment is
+"Approve, remember prefix". Command cards include the reason, HTML-escaped command,
+and proposed allow-prefix rule when present. File approvals offer the decisions
+their response type allows (approve once,
 approve for session where the type permits, decline), permission approvals offer
 the profile/scope choices from the request. `item/tool/requestUserInput` renders one
 message per question following the generated question type: `options` as buttons

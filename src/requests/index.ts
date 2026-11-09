@@ -1,10 +1,11 @@
 import type { CodexClient } from "../codex/client.js";
 import type { ServerRequest } from "../codex/generated/ServerRequest.js";
 import type { CommandExecutionApprovalDecision } from "../codex/generated/v2/CommandExecutionApprovalDecision.js";
+import type { CommandExecutionRequestApprovalParams } from "../codex/generated/v2/CommandExecutionRequestApprovalParams.js";
 import type { PermissionsRequestApprovalParams } from "../codex/generated/v2/PermissionsRequestApprovalParams.js";
 import type { ToolRequestUserInputParams } from "../codex/generated/v2/ToolRequestUserInputParams.js";
 import type { Config } from "../config/index.js";
-import { truncateText } from "../render/index.js";
+import { escapeHtml, truncateText } from "../render/index.js";
 import { KeyedWorkers, type Store } from "../store/index.js";
 import type { Sync } from "../sync/index.js";
 import type { Sender } from "../telegram/sender.js";
@@ -33,6 +34,26 @@ interface Choice {
   answer?: string;
   number?: number;
 }
+function commandApprovalHtml(p: CommandExecutionRequestApprovalParams): string {
+  const parts = [{ text: "Approval requested", code: false }];
+  if (p.reason) parts.push({ text: `\n${p.reason}`, code: false });
+  if (p.command)
+    parts.push({ text: "\n", code: false }, { text: p.command, code: true });
+  if (p.proposedExecpolicyAmendment)
+    parts.push(
+      { text: "\nProposed rule: allow commands starting with ", code: false },
+      { text: p.proposedExecpolicyAmendment.join(" "), code: true },
+    );
+  let remaining = 4096;
+  return parts
+    .map(({ text, code }) => {
+      const clipped = truncateText(text, remaining);
+      remaining -= clipped.length;
+      const escaped = escapeHtml(clipped);
+      return code && clipped ? `<code>${escaped}</code>` : escaped;
+    })
+    .join("");
+}
 export class Requests {
   private secrets = new Map<string, string>();
   private locks = new KeyedWorkers();
@@ -59,9 +80,11 @@ export class Requests {
                   accept: "Approve once",
                   acceptForSession: "Approve for session",
                   decline: "Decline",
-                  cancel: "Cancel",
+                  cancel: "No, stop turn",
                 }[decision] ?? decision)
-              : "Approve proposed policy",
+              : "acceptWithExecpolicyAmendment" in decision
+                ? "Approve, remember prefix"
+                : "Approve proposed policy",
           response: { decision },
         }));
       }
@@ -218,11 +241,18 @@ export class Requests {
               },
             ],
       );
+      const commandApproval =
+        request.method === "item/commandExecution/requestApproval";
       const params = {
         message_thread_id: topic.message_thread_id,
-        text: prompt.secret
-          ? `${truncateText(prompt.text.slice(0, -SECRET_MARKER.length), 4095 - SECRET_MARKER.length)}\n${SECRET_MARKER}`
-          : truncateText(prompt.text, 4096),
+        ...(commandApproval ? { parse_mode: "HTML" } : {}),
+        text: commandApproval
+          ? commandApprovalHtml(
+              request.params as CommandExecutionRequestApprovalParams,
+            )
+          : prompt.secret
+            ? `${truncateText(prompt.text.slice(0, -SECRET_MARKER.length), 4095 - SECRET_MARKER.length)}\n${SECRET_MARKER}`
+            : truncateText(prompt.text, 4096),
         reply_markup: {
           inline_keyboard: prompt.secret ? [] : buttons.map((b) => [b]),
         },

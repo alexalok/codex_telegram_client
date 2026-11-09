@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { ServerRequest } from "../src/codex/generated/ServerRequest.js";
+import { stripHtml } from "../src/render/index.js";
 import { Requests, SECRET_MARKER } from "../src/requests/index.js";
 import { Sync } from "../src/sync/index.js";
 import { Poller } from "../src/telegram/poller.js";
@@ -257,7 +258,7 @@ test("S15_method_adapters_available_choices_and_stale_reissue_preserve_message_i
         };
         assert.deepEqual(
           markup.inline_keyboard.flat().map((b) => b.text),
-          ["Cancel", "Approve once"],
+          ["No, stop turn", "Approve once"],
         );
         const sends = h.botCalls.filter(
           (c) => c.method === "sendMessage",
@@ -403,7 +404,9 @@ test("review3_prompt_lengths_preserve_secret_marker_and_question_numbering", asy
         command: "c".repeat(6000),
       },
     } as ServerRequest);
-    assert.ok([...String(h.botCalls.at(-1)?.params.text)].length <= 4096);
+    const commandHtml = String(h.botCalls.at(-1)?.params.text);
+    assert.ok(stripHtml(commandHtml).length <= 4096);
+    assert.ok(commandHtml.endsWith("</code>"));
   } finally {
     await h.close();
   }
@@ -470,6 +473,51 @@ test("S24_stale_unpruned_secret_reply_is_redacted_deleted_and_expired", async ()
     );
     assert.equal(h.botCalls.at(-1)?.params.text, "this question has expired");
     assert.equal(h.store.all("SELECT * FROM server_requests").length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test("S15_command_card_preserves_reason_command_and_proposed_rule_with_clear_decisions", async () => {
+  const h = await harness();
+  try {
+    h.addThread("a");
+    const sync = new Sync(h.store, h.client, h.sender, h.config);
+    await sync.reconcile(true);
+    const requests = new Requests(h.store, h.client, h.sender, sync, h.config);
+    const amendment = {
+      acceptWithExecpolicyAmendment: {
+        execpolicy_amendment: ["curl", "<host>"],
+      },
+    };
+    await requests.handle({
+      id: 90,
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "a",
+        turnId: "t",
+        itemId: "cmd",
+        reason: "Fetch <data> & inspect",
+        command: "curl <host> && echo ok",
+        proposedExecpolicyAmendment: ["curl", "<host>"],
+        availableDecisions: ["accept", amendment, "cancel"],
+      },
+    } as unknown as ServerRequest);
+    const card = h.botCalls.findLast((c) => c.method === "sendMessage")?.params;
+    assert.ok(card);
+    assert.equal(card.parse_mode, "HTML");
+    assert.equal(
+      card.text,
+      "Approval requested\nFetch &lt;data&gt; &amp; inspect\n<code>curl &lt;host&gt; &amp;&amp; echo ok</code>\nProposed rule: allow commands starting with <code>curl &lt;host&gt;</code>",
+    );
+    const buttons = (
+      card.reply_markup as { inline_keyboard: { text: string }[][] }
+    ).inline_keyboard.flat();
+    assert.deepEqual(
+      buttons.map((b) => b.text),
+      ["Approve once", "Approve, remember prefix", "No, stop turn"],
+    );
+    assert.ok(buttons.every((b) => b.text.length <= 30));
   } finally {
     await h.close();
   }
