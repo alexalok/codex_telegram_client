@@ -260,12 +260,13 @@ calls or daemon configuration changes are made.
   root without broadening the exemption to all of `$CODEX_HOME`. No image existed
   there during the check and no billable image was generated just for this probe.
 
-### Pending live Telegram verification
+### Live Telegram verification status
 
-The §15.4 real-group rate-limit soak, §15.5 bot-owned forum service-message echo,
-and §15.8 iOS/Android/desktop command-tap checks are pending live verification.
-No Telegram credentials were provided to this probe and no real Bot API call was
-made; fake budgets are conservative test assumptions, not measured thresholds.
+§15.8 command taps were verified live in round 2 (below). The §15.4 real-group
+rate-limit soak was not run: no 429 was observed during either round, so fake
+budgets remain conservative test assumptions, not measured thresholds. §15.5
+bot-owned `forum_topic_*` service messages were seen as ordinary "changed the
+topic name" rows in the group and produced no duplicate intent.
 
 ## Exact error-shape probes (2026-11-08, 0.164.0)
 
@@ -322,3 +323,42 @@ one. No-op name probes detect deletion within a bounded round-robin scan; exact
 `TOPIC_ID_INVALID` is treated as missing alongside "message thread not found".
 `scripts/probes/trial-app.mjs` reproduces app-side start/turn/archive/unarchive
 operations for the trial. The implementation agent did not restart the trial.
+
+## Live trial round 2 (2026-11-09, 0.164.0)
+
+Same group and bot; evidence in `/tmp/ctc-trial/ctc-round2.log` and the state
+database (`sends`, `server_requests`, `topics`, `files`). Results:
+
+- Files out (§15.8): tapping `/get_report_txt` in the final-answer message from
+  the previous day queued a command while the client was down; after restart the
+  bot replied with the document and caption
+  `<code>/tmp/ctc-trial/work/report.txt</code> · 67 B · captured 18:17`, as a
+  reply to the tap, on iOS. The snapshot was served from the per-thread registry.
+- One answer per turn: with a single client instance a text task produced one
+  progress line and one final message. A duplicate progress line observed once
+  was caused by two client processes sharing the state database (Telegram logged
+  "Conflict: terminated by other getUpdates request" and the progress send row
+  had `attempts = 2`). Run exactly one instance per bot token.
+- Progress: the collapsed "Done." line was judged noise because the typing status
+  already shows activity; `telegram.progress_keep` now defaults to `delete`.
+- Voice: transcription via the OpenCodex gateway returned one italic transcript
+  reply and one answer.
+- Topic deletion → archive: deleting a topic in Telegram was detected by the
+  liveness probe within one tick and archived the thread
+  (`orphan_cause = "topic deleted"`, `codex_archived = 1`); `thread/unarchive`
+  from the probe script recreated the topic with the "topic recreated" note and
+  the file registry survived (it is keyed by thread).
+- Scope: a thread outside `include_cwd_prefixes` with an earlier tombstone row
+  was recreated because the scope filter only ran for tombstone-free threads;
+  fixed so scope applies to every discovery and recreation.
+- Approvals (S15): with the daemon's `approvals_reviewer = "auto_review"` the
+  reviewer approved the escalation itself and no server request reached any
+  client. With `[codex] approvals_reviewer = "user"` forwarded on
+  `thread/start`/`thread/resume`, `item/commandExecution/requestApproval`
+  arrived with `availableDecisions = ["accept", {acceptWithExecpolicyAmendment},
+  "cancel"]` (no `decline`) and a `proposedExecpolicyAmendment` prefix; the card
+  showed those three choices, "cancel" ended the turn with "Turn interrupted.".
+  Cards now include the reason, the command and the proposed prefix rule.
+- Steering: `turn/steer` was accepted; a turn that looked stuck was an upstream
+  provider 429 lasting about 11 minutes, surfaced as model errors, not a client
+  defect.
