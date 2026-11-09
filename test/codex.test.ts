@@ -419,3 +419,31 @@ test("live_unsupported_history_errors_cool_down_per_thread_and_log_once_per_epis
   await c.connect();
   assert.equal(c.available("a"), true);
 });
+
+test("configured approval reviewer is forwarded on resume and otherwise omitted", async (t) => {
+  const s = await server(t, (frame, peer) => {
+    if (frame.method === "thread/resume")
+      peer.send(
+        JSON.stringify({ id: frame.id, result: { thread: { id: "a" } } }),
+      );
+  });
+  for (const approvalsReviewer of [
+    undefined,
+    "user",
+    "auto_review",
+    "guardian_subagent",
+  ] as const) {
+    const c = client(t, s.path, { approvalsReviewer });
+    await c.connect();
+    await c.resume("a");
+    assert.deepEqual(
+      s.frames.findLast((f) => f.method === "thread/resume")?.params,
+      {
+        threadId: "a",
+        excludeTurns: true,
+        ...(approvalsReviewer === undefined ? {} : { approvalsReviewer }),
+      },
+    );
+    c.close();
+  }
+});

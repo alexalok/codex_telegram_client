@@ -147,3 +147,26 @@ test("live_topic_probe_budget_defaults_to_five_and_can_be_disabled", () => {
     0,
   );
 });
+
+test("approval reviewer configuration accepts supported values and rejects unknown ones", () => {
+  const base =
+    '[telegram]\ntoken_env="TOKEN"\nchat_id=-100\nallowed_user_ids=[7]\n';
+  assert.equal(
+    loadConfig(base, { TOKEN: "secret" }).codex.approvals_reviewer,
+    undefined,
+  );
+  for (const reviewer of ["user", "auto_review", "guardian_subagent"])
+    assert.equal(
+      loadConfig(`${base}[codex]\napprovals_reviewer="${reviewer}"`, {
+        TOKEN: "secret",
+      }).codex.approvals_reviewer,
+      reviewer,
+    );
+  assert.throws(
+    () =>
+      loadConfig(`${base}[codex]\napprovals_reviewer="unknown"`, {
+        TOKEN: "secret",
+      }),
+    /codex.approvals_reviewer: unsupported value/,
+  );
+});

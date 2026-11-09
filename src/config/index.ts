@@ -23,7 +23,12 @@ export function loadConfig(
       "typing",
       "icons",
     ],
-    codex: ["socket", "default_cwd", "unsubscribe_idle_hours"],
+    codex: [
+      "socket",
+      "default_cwd",
+      "unsubscribe_idle_hours",
+      "approvals_reviewer",
+    ],
     sync: [
       "reconcile_interval_s",
       "full_scan_every_ticks",
@@ -163,6 +168,14 @@ export function loadConfig(
       ),
       default_cwd: path(str("codex", "default_cwd", "") || home),
       unsubscribe_idle_hours: idle,
+      approvals_reviewer:
+        section("codex").approvals_reviewer === undefined
+          ? undefined
+          : choice("codex", "approvals_reviewer", "user", [
+              "user",
+              "auto_review",
+              "guardian_subagent",
+            ]),
     },
     sync: {
       reconcile_interval_s: num("sync", "reconcile_interval_s", 60),

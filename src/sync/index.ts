@@ -134,7 +134,12 @@ export class Sync {
     );
     this.creating++;
     try {
-      const result = await this.codex.call("thread/start", { cwd: row.cwd });
+      const result = await this.codex.call("thread/start", {
+        cwd: row.cwd,
+        ...(this.config.codex.approvals_reviewer === undefined
+          ? {}
+          : { approvalsReviewer: this.config.codex.approvals_reviewer }),
+      });
       this.store.run(
         "UPDATE topics SET thread_id=?,create_state='ready' WHERE id=?",
         result.thread.id,

@@ -9,6 +9,7 @@ import type { ClientRequest } from "./generated/ClientRequest.js";
 import type { InitializeResponse } from "./generated/InitializeResponse.js";
 import type { ServerNotification } from "./generated/ServerNotification.js";
 import type { ServerRequest } from "./generated/ServerRequest.js";
+import type { ApprovalsReviewer } from "./generated/v2/ApprovalsReviewer.js";
 import type { Responses } from "./responses.js";
 
 export class ConnectionLost extends Error {
@@ -56,6 +57,7 @@ export type CodexEvents = {
   warning: [string];
 };
 export type ClientOptions = {
+  approvalsReviewer?: ApprovalsReviewer | undefined;
   startDaemon?: () => Promise<void>;
   now?: () => number;
   sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
@@ -105,6 +107,7 @@ export class CodexClient extends EventEmitter<CodexEvents> {
     milliseconds: number,
     signal: AbortSignal,
   ) => Promise<void>;
+  private readonly approvalsReviewer: ApprovalsReviewer | undefined;
   private readonly checkVersion: () => Promise<string | undefined>;
   readonly subscribed = new Set<string>();
   readonly unsubscribedIdleAt = new Map<string, number>();
@@ -114,6 +117,7 @@ export class CodexClient extends EventEmitter<CodexEvents> {
     options: ClientOptions = {},
   ) {
     super();
+    this.approvalsReviewer = options.approvalsReviewer;
     this.startDaemon =
       options.startDaemon ??
       (async () => {
@@ -356,6 +360,9 @@ export class CodexClient extends EventEmitter<CodexEvents> {
     const result = await this.call("thread/resume", {
       threadId,
       excludeTurns: true,
+      ...(this.approvalsReviewer === undefined
+        ? {}
+        : { approvalsReviewer: this.approvalsReviewer }),
     });
     if (connection !== this.connection || !this.connected)
       throw new ConnectionLost();

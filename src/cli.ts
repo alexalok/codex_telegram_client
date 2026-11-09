@@ -37,7 +37,9 @@ async function main(): Promise<void> {
     dirname(path),
   );
   const store = new Store(join(config.state.dir, "state.db"));
-  const codex = new CodexClient(config.codex.socket);
+  const codex = new CodexClient(config.codex.socket, {
+    approvalsReviewer: config.codex.approvals_reviewer,
+  });
   const sender = createSender(store, config);
   codex.on("warning", (message) => console.warn(message));
   if (command === "doctor" || command === "link") {

@@ -396,3 +396,27 @@ test("live_global_pagination_outage_is_not_retried_each_tick", async () => {
     await h.close();
   }
 });
+
+test("configured approval reviewer is forwarded on start and otherwise omitted", async () => {
+  const h = await harness();
+  try {
+    const sync = new Sync(h.store, h.client, h.sender, h.config);
+    assert.equal(h.config.codex.approvals_reviewer, undefined);
+    for (const [i, reviewer] of (
+      [undefined, "user", "auto_review", "guardian_subagent"] as const
+    ).entries()) {
+      h.config.codex.approvals_reviewer = reviewer;
+      const topic = sync.insertTelegram(500 + i, "Test");
+      await sync.ensureThread(topic.id);
+      assert.deepEqual(
+        h.calls.findLast((c) => c.method === "thread/start")?.params,
+        {
+          cwd: topic.cwd,
+          ...(reviewer === undefined ? {} : { approvalsReviewer: reviewer }),
+        },
+      );
+    }
+  } finally {
+    await h.close();
+  }
+});

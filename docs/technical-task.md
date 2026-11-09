@@ -729,7 +729,10 @@ logged, listed by `/status` (topic) and `/sync` (General), and announced in the
 topic on a best-effort basis (the announcement is itself a `notice` send and may
 fail). Scenario 17 covers both sides of the send/commit window.
 
-9.9 Approvals and questions. Each server request is stored in `server_requests`
+9.9 Approvals and questions. Optional `codex.approvals_reviewer` is passed as
+`approvalsReviewer` on thread start and resume; unset preserves the daemon default.
+Set `"user"` to route approval requests to the client instead of automatic review.
+Each server request is stored in `server_requests`
 with a local short id for callback data (`a:<local_id>:<n>`). Rendering and
 responses are method-specific adapters over the generated types: command and
 file approvals offer the decisions their response type allows (approve once,
@@ -820,6 +823,7 @@ waiting = ""
 socket = ""                         # default: $CODEX_HOME/app-server-control/app-server-control.sock
 default_cwd = ""                    # default: $HOME
 unsubscribe_idle_hours = 0          # 0 = keep subscriptions; see §5.5
+# approvals_reviewer = "user"        # user | auto_review | guardian_subagent; unset = daemon default
 
 [sync]
 reconcile_interval_s = 60
