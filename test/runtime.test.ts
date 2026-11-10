@@ -882,3 +882,105 @@ test("review4_downtime_summary_uses_local_clock_times", async () => {
     await h.close();
   }
 });
+
+test("live_default_progress_off_keeps_typing_answers_and_terminal_status_without_progress_messages", async () => {
+  const h = await harness();
+  const app = new ClientRuntime(h.store, h.client, h.sender, h.config, 42);
+  try {
+    assert.equal(h.config.telegram.progress, "off");
+    h.addThread("a");
+    const topic = app.sync.insertTelegram(40, "Topic");
+    h.store.run(
+      "UPDATE topics SET thread_id='a',create_state='ready' WHERE id=?",
+      topic.id,
+    );
+    for (const status of ["completed", "interrupted", "failed"] as const) {
+      const turn = {
+        id: status,
+        rootTurnId: null,
+        itemsView: "full" as const,
+        items: [],
+        status: "inProgress" as const,
+        error: null,
+        startedAt: Math.floor(Date.now() / 1000),
+        completedAt: null,
+        durationMs: null,
+      };
+      await app.notification({
+        method: "turn/started",
+        params: { threadId: "a", turn },
+      });
+      await app.presence();
+      await h.sender.queue.add({
+        lane: 4,
+        bucket: "presence",
+        run: async () => {},
+      });
+      await app.notification({
+        method: "item/completed",
+        params: {
+          threadId: "a",
+          turnId: turn.id,
+          item: {
+            type: "agentMessage",
+            id: `comment-${status}`,
+            text: "Working commentary",
+            phase: "commentary",
+            memoryCitation: null,
+            delivery: null,
+            questions: null,
+          },
+        },
+      });
+      await app.notification({
+        method: "turn/completed",
+        params: {
+          threadId: "a",
+          turn: {
+            ...turn,
+            status,
+            completedAt: turn.startedAt + 1,
+            items:
+              status === "completed"
+                ? [
+                    {
+                      type: "agentMessage",
+                      id: "answer",
+                      text: "Final answer",
+                      phase: "final_answer",
+                      memoryCitation: null,
+                      delivery: null,
+                      questions: null,
+                    },
+                  ]
+                : [],
+          },
+        },
+      });
+    }
+    assert.equal(
+      h.botCalls.filter(
+        (c) => c.method === "sendChatAction" && c.params.action === "typing",
+      ).length,
+      3,
+    );
+    assert.deepEqual(
+      h.botCalls
+        .filter((c) => c.method === "sendMessage")
+        .map((c) => c.params.text),
+      ["Final answer", "Turn interrupted.", "Turn failed."],
+    );
+    assert.equal(
+      h.store.all("SELECT * FROM sends WHERE owner_kind='progress'").length,
+      0,
+    );
+    assert.ok(
+      !h.botCalls.some(
+        (c) => c.method === "editMessageText" || c.method === "deleteMessage",
+      ),
+    );
+  } finally {
+    await app.stop();
+    await h.close();
+  }
+});

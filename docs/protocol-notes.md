@@ -359,6 +359,12 @@ database (`sends`, `server_requests`, `topics`, `files`). Results:
   "cancel"]` (no `decline`) and a `proposedExecpolicyAmendment` prefix; the card
   showed those three choices, "cancel" ended the turn with "Turn interrupted.".
   Cards now include the reason, the command and the proposed prefix rule.
+  Rechecked on the final build: the card showed reason, command, cwd and the
+  proposed prefix with "Approve once" / "Approve, remember prefix" /
+  "No, stop turn"; the user confirmed the flow worked.
+- Progress messages: even deleted at turn end, the transient "Working…" and
+  "Done." lines were judged noise; `telegram.progress` defaults to `off` and the
+  typing indicator is the only activity signal.
 - Steering: `turn/steer` was accepted; a turn that looked stuck was an upstream
   provider 429 lasting about 11 minutes, surfaced as model errors, not a client
   defect.

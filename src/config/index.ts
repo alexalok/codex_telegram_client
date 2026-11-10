@@ -139,7 +139,7 @@ export function loadConfig(
       token_env: tokenEnv,
       chat_id: chat,
       allowed_user_ids: users as number[],
-      progress: choice("telegram", "progress", "compact", ["compact", "off"]),
+      progress: choice("telegram", "progress", "off", ["compact", "off"]),
       progress_keep: choice("telegram", "progress_keep", "delete", [
         "collapse",
         "delete",

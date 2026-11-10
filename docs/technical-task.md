@@ -607,8 +607,9 @@ hard split on a code point boundary outside tags and entities; each chunk is
 independently valid HTML. If Telegram rejects the HTML, the chunk is sent as plain
 text.
 
-9.4 Progress. Per `telegram.progress`: `off` (final answers only) or `compact`
-(default): one progress message per turn, lane 3, holding the latest commentary
+9.4 Progress. `telegram.progress = "off"` by default: the typing indicator is the
+activity signal; final answers and interrupted/failed status lines remain enabled.
+Opt-in `"compact"` sends one progress message per turn, lane 3, holding the latest commentary
 or reasoning headline and the last 8 actions in an expandable blockquote; on
 `turn/completed` deleted (`progress_keep = "delete"`, default) or collapsed to one line
 (`"collapse"`). A failed progress deletion is logged and does not fail turn finalization.
@@ -812,7 +813,7 @@ environment variables named in the file. Required: `telegram.token_env`,
 token_env = "CTC_TELEGRAM_TOKEN"
 chat_id = -1001234567890
 allowed_user_ids = [12345678]
-progress = "compact"                # off | compact
+progress = "off"                    # off (default) | compact (opt-in)
 progress_keep = "delete"            # delete (default) | collapse
 stream_edit_interval_ms = 1500      # floor; actual interval derives from edits_per_minute
 group_messages_per_minute = 18

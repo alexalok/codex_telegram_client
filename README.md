@@ -168,10 +168,11 @@ that might compete with a running client or before backing up state.
 ## Defaults and operational limits
 
 The [example configuration](config.example.toml) lists every option. Defaults
-include compact progress deleted on completion, reactions and typing,
+include no progress messages, reactions and typing as the activity signal,
 a 1.5-second minimum streaming edit interval, and separate per-minute budgets
-of 18 sends, 60 edits, and 60 presence operations for the whole group. The actual
-edit interval increases with concurrent editable messages. A Telegram 429 pauses
+of 18 sends, 60 edits, and 60 presence operations for the whole group.
+Opt-in `telegram.progress = "compact"` adds a progress message deleted on completion.
+The actual edit interval increases with concurrent editable messages. A Telegram 429 pauses
 the shared queue for `retry_after`; these budgets are configurable assumptions,
 not measured guarantees about Telegram's limits.
 
