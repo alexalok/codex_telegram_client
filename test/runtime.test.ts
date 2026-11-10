@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import test from "node:test";
 import { ClientRuntime } from "../src/runtime.js";
+import { BotError } from "../src/telegram/api.js";
 import { Poller } from "../src/telegram/poller.js";
 import { harness } from "./helpers/harness.js";
 
@@ -883,11 +884,10 @@ test("review4_downtime_summary_uses_local_clock_times", async () => {
   }
 });
 
-test("live_default_progress_off_keeps_typing_answers_and_terminal_status_without_progress_messages", async () => {
+test("live_typing_answers_and_terminal_status_without_progress_messages", async () => {
   const h = await harness();
   const app = new ClientRuntime(h.store, h.client, h.sender, h.config, 42);
   try {
-    assert.equal(h.config.telegram.progress, "off");
     h.addThread("a");
     const topic = app.sync.insertTelegram(40, "Topic");
     h.store.run(
@@ -979,6 +979,46 @@ test("live_default_progress_off_keeps_typing_answers_and_terminal_status_without
         (c) => c.method === "editMessageText" || c.method === "deleteMessage",
       ),
     );
+  } finally {
+    await app.stop();
+    await h.close();
+  }
+});
+
+test("polling_conflict_reaches_fatal_exit_path_and_shutdown_closes_socket_after_draining", async () => {
+  const h = await harness();
+  const app = new ClientRuntime(h.store, h.client, h.sender, h.config, 42);
+  try {
+    let polls = 0;
+    const call = h.api.call.bind(h.api);
+    h.api.call = async (...args: Parameters<typeof call>) => {
+      if (args[0] === "getUpdates") {
+        if (++polls === 1) return [] as never;
+        throw new BotError(
+          409,
+          "Conflict: terminated by other getUpdates request",
+        );
+      }
+      return call(...args);
+    };
+    await app.start();
+    const failure = await app.failure;
+    assert.equal(
+      failure.message,
+      "Another client is polling this bot token; stopping",
+    );
+    assert.equal(polls, 2);
+    let flushed = false;
+    void app.poller.workers.run(40, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      h.store.setState("flushed", "yes");
+      flushed = true;
+    });
+    await app.stop();
+    assert.equal(flushed, true);
+    assert.equal(h.store.getState("flushed"), "yes");
+    assert.equal(h.client.connected, false);
+    assert.equal(polls, 2);
   } finally {
     await app.stop();
     await h.close();

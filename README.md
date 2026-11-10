@@ -171,13 +171,20 @@ The [example configuration](config.example.toml) lists every option. Defaults
 include no progress messages, reactions and typing as the activity signal,
 a 1.5-second minimum streaming edit interval, and separate per-minute budgets
 of 18 sends, 60 edits, and 60 presence operations for the whole group.
-Opt-in `telegram.progress = "compact"` adds a progress message deleted on completion.
 The actual edit interval increases with concurrent editable messages. A Telegram 429 pauses
 the shared queue for `retry_after`; these budgets are configurable assumptions,
 not measured guarantees about Telegram's limits.
 
-If the daemon defaults to `auto_review`, set `[codex] approvals_reviewer = "user"`
-to receive approval requests in Telegram.
+`codex.approvals_reviewer` is optional. Unset keeps the daemon's reviewer:
+auto-review handles some requests itself and forwards delegated requests to
+Telegram as cards. Set `approvals_reviewer = "user"` in `[codex]` to send every
+approval to Telegram. This applies to all mapped threads the client resumes,
+including app and CLI threads.
+
+Only one client may poll a bot token. A `getUpdates` conflict (HTTP 409) logs
+"Another client is polling this bot token; stopping", shuts down cleanly and exits
+nonzero. Stop the other poller before restarting. Transport and server errors
+continue retrying with backoff.
 
 Reconciliation runs every 60 seconds, with a complete scan every 10 ticks and 20
 existence reads per tick. Default discovery includes `appServer`, `cli`, and

@@ -166,19 +166,21 @@ test("review2_free_edit_bucket_is_not_blocked_by_throttled_send", async () => {
     { name: "send", at: 60000 },
   ]);
 });
-test("review2_poller_retries_network_error_and_finishes_failed_update_once", async () => {
+test("review2_poller_retries_network_and_gateway_errors_and_finishes_failed_update_once", async () => {
   const store = new Store(":memory:");
   const api = new BotApi("fake", -100);
   const controller = new AbortController();
   let calls = 0;
   api.call = async () => {
-    if (calls++ === 0) throw new BotError(0, "network");
+    calls++;
+    if (calls === 1) throw new BotError(0, "network");
+    if (calls === 2) throw new BotError(502, "Bad Gateway");
     controller.abort();
     return [] as never;
   };
   const poller = new Poller(store, api, [7], 42);
   await poller.run(controller.signal);
-  assert.equal(calls, 2);
+  assert.equal(calls, 3);
   let attempts = 0;
   poller.onUpdate = async () => {
     attempts++;
@@ -267,5 +269,33 @@ test("live_TOPIC_NOT_MODIFIED_is_success_for_all_topic_mutations", async () => {
     );
   } finally {
     await h.close();
+  }
+});
+
+test("polling_conflict_fails_once_without_retry", async () => {
+  const store = new Store(":memory:");
+  try {
+    const api = new BotApi("fake", -100);
+    let calls = 0;
+    api.call = async () => {
+      calls++;
+      throw new BotError(
+        409,
+        "Conflict: terminated by other getUpdates request",
+      );
+    };
+    const poller = new Poller(store, api, [7], 42);
+    await assert.rejects(
+      poller.run(new AbortController().signal),
+      /Another client is polling this bot token; stopping/,
+    );
+    assert.equal(calls, 1);
+    await assert.rejects(
+      poller.drainStartup(),
+      /Another client is polling this bot token; stopping/,
+    );
+    assert.equal(calls, 2);
+  } finally {
+    store.close();
   }
 });

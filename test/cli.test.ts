@@ -125,3 +125,66 @@ ClientRuntime.prototype.stop=async function(){await stop.call(this);writeFileSyn
     await h.close();
   }
 });
+
+test("poller_fatal_signal_closes_runtime_and_exits_nonzero_without_hanging", async () => {
+  const { harness } = await import("./helpers/harness.js");
+  const h = await harness();
+  try {
+    const config = join(h.dir, "cli.toml");
+    const stopped = join(h.dir, "stopped");
+    await writeFile(
+      config,
+      `${valid}[codex]\nsocket=${JSON.stringify(join(h.dir, "daemon.sock"))}\n[state]\ndir=${JSON.stringify(join(h.dir, "cli-state"))}\n`,
+    );
+    const preload = join(h.dir, "failure.mts");
+    await writeFile(
+      preload,
+      `import {ClientRuntime} from ${JSON.stringify(join(root, "src/runtime.ts"))};
+import {BotApi} from ${JSON.stringify(join(root, "src/telegram/api.ts"))};
+import {writeFileSync} from "node:fs";
+globalThis.fetch=async()=>new Response(JSON.stringify({ok:true,result:{id:42}}),{status:200});
+BotApi.prototype.call=async()=>({id:42});
+ClientRuntime.prototype.start=async function(){await this.codex.connect();setInterval(()=>{},10000);this.failure=Promise.resolve(Error("Another client is polling this bot token; stopping"));};
+const stop=ClientRuntime.prototype.stop;
+ClientRuntime.prototype.stop=async function(){await stop.call(this);writeFileSync(${JSON.stringify(stopped)},String(this.codex.connected));};`,
+    );
+    const child = spawn(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        "--import",
+        preload,
+        join(root, "src/cli.ts"),
+        "--config",
+        config,
+      ],
+      {
+        cwd: root,
+        env: { ...process.env, CTC_TEST_TOKEN: "fake-test-token" },
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    );
+    let stderr = "";
+    child.stderr.on("data", (chunk) => {
+      stderr += String(chunk);
+    });
+    const timer = setTimeout(() => child.kill("SIGKILL"), 3000);
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.on("error", reject);
+      child.on("exit", resolve);
+    });
+    clearTimeout(timer);
+    assert.equal(code, 1, stderr);
+    assert.equal(
+      (
+        stderr.match(/Another client is polling this bot token; stopping/g) ??
+        []
+      ).length,
+      1,
+    );
+    assert.equal(await readFile(stopped, "utf8"), "false");
+  } finally {
+    await h.close();
+  }
+});

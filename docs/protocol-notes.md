@@ -340,7 +340,8 @@ database (`sends`, `server_requests`, `topics`, `files`). Results:
   "Conflict: terminated by other getUpdates request" and the progress send row
   had `attempts = 2`). Run exactly one instance per bot token.
 - Progress: the collapsed "Done." line was judged noise because the typing status
-  already shows activity; `telegram.progress_keep` now defaults to `delete`.
+  already shows activity; the default was changed to delete at that point,
+  before the subsequent removal of progress messages described below.
 - Voice: transcription via the OpenCodex gateway returned one italic transcript
   reply and one answer.
 - Topic deletion → archive: deleting a topic in Telegram was detected by the
@@ -352,8 +353,8 @@ database (`sends`, `server_requests`, `topics`, `files`). Results:
   was recreated because the scope filter only ran for tombstone-free threads;
   fixed so scope applies to every discovery and recreation.
 - Approvals (S15): with the daemon's `approvals_reviewer = "auto_review"` the
-  reviewer approved the escalation itself and no server request reached any
-  client. With `[codex] approvals_reviewer = "user"` forwarded on
+  reviewer approved that particular command itself. Delegated requests (for
+  example computer-use approvals) still reach connected clients, per user report. With `[codex] approvals_reviewer = "user"` forwarded on
   `thread/start`/`thread/resume`, `item/commandExecution/requestApproval`
   arrived with `availableDecisions = ["accept", {acceptWithExecpolicyAmendment},
   "cancel"]` (no `decline`) and a `proposedExecpolicyAmendment` prefix; the card
@@ -363,8 +364,8 @@ database (`sends`, `server_requests`, `topics`, `files`). Results:
   proposed prefix with "Approve once" / "Approve, remember prefix" /
   "No, stop turn"; the user confirmed the flow worked.
 - Progress messages: even deleted at turn end, the transient "Working…" and
-  "Done." lines were judged noise; `telegram.progress` defaults to `off` and the
-  typing indicator is the only activity signal.
+  "Done." lines were judged noise. Progress messages and their configuration
+  were subsequently removed; typing is the only activity signal.
 - Steering: `turn/steer` was accepted; a turn that looked stuck was an upstream
   provider 429 lasting about 11 minutes, surfaced as model errors, not a client
   defect.

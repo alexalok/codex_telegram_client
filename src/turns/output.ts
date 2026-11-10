@@ -7,7 +7,7 @@ import type { ThreadTurnsListResponse } from "../codex/generated/v2/ThreadTurnsL
 import type { Turn } from "../codex/generated/v2/Turn.js";
 import type { Config } from "../config/index.js";
 import { type Chunk, escapeHtml, renderMarkdown } from "../render/index.js";
-import { KeyedWorkers, type SendRow, type Store } from "../store/index.js";
+import { KeyedWorkers, type Store } from "../store/index.js";
 import type { Sync, Topic } from "../sync/index.js";
 import { BotError } from "../telegram/api.js";
 import type { Sender } from "../telegram/sender.js";
@@ -18,7 +18,6 @@ interface TurnRow {
   thread_id: string;
   started_by: string;
   mode: "phase" | "fallback" | null;
-  progress_message_id: number | null;
   started_at: number;
   completed_at: number | null;
   status: string | null;
@@ -38,11 +37,6 @@ interface Memory {
   threadId: string;
   turn: Turn;
   items: Map<string, ThreadItem>;
-  headline: string;
-  headlineItemId: string | null;
-  safeHeadlines: Map<string, string>;
-  actions: Map<string, string>;
-  progressRevision: number;
 }
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const numbers = (json: string) => JSON.parse(json) as number[];
@@ -134,11 +128,6 @@ export class Outputs {
         threadId,
         turn,
         items: new Map(),
-        headline: "",
-        headlineItemId: null,
-        safeHeadlines: new Map(),
-        actions: new Map(),
-        progressRevision: Date.now(),
       };
       this.memory.set(id, state);
     }
@@ -172,22 +161,6 @@ export class Outputs {
         ),
     );
   }
-  private headline(
-    state: Memory,
-    itemId: string,
-    text: string,
-    safe = false,
-  ): void {
-    state.headline = text;
-    state.headlineItemId = itemId;
-    if (safe && text.trim() && state.safeHeadlines.get(itemId) !== text) {
-      state.safeHeadlines.delete(itemId);
-      state.safeHeadlines.set(itemId, text);
-    }
-  }
-  private safeHeadline(state: Memory): string {
-    return [...state.safeHeadlines.values()].at(-1) || "Done.";
-  }
   private observe(state: Memory, item: ThreadItem, completed = false): void {
     if (item.type === "userMessage" && this.local(state.turn.id, [item]))
       this.store.run(
@@ -200,17 +173,6 @@ export class Outputs {
         item.phase === null ? "fallback" : "phase",
         state.turn.id,
       );
-    if (item.type === "agentMessage" && item.phase === "commentary")
-      this.headline(state, item.id, item.text, true);
-    if (item.type === "reasoning" && item.summary.length)
-      this.headline(state, item.id, item.summary.join("\n"), true);
-    if (
-      completed &&
-      item.type !== "agentMessage" &&
-      item.type !== "userMessage" &&
-      item.type !== "reasoning"
-    )
-      this.action(state, item);
   }
   private async notification(
     topic: Topic,
@@ -223,7 +185,6 @@ export class Outputs {
           event.params.turn.id,
           event.params.turn,
         );
-        await this.progress(topic, state);
         for (const item of state.items.values())
           if (item.type === "userMessage") await this.quote(topic, state, item);
         return;
@@ -236,7 +197,6 @@ export class Outputs {
         state.items.set(item.id, item);
         this.observe(state, item, event.method === "item/completed");
         if (item.type === "userMessage") {
-          await this.progress(topic, state);
           await this.quote(topic, state, item);
           return;
         }
@@ -245,20 +205,7 @@ export class Outputs {
             if (event.method === "item/completed")
               await this.finalize(topic, state, item);
             else await this.placeholder(topic, state, item);
-          } else {
-            this.headline(
-              state,
-              item.id,
-              item.text,
-              item.phase === "commentary",
-            );
-            await this.progress(topic, state);
           }
-        } else {
-          if (item.type === "reasoning")
-            this.headline(state, item.id, item.summary.join("\n"), true);
-          else this.action(state, item);
-          await this.progress(topic, state);
         }
         return;
       }
@@ -271,45 +218,6 @@ export class Outputs {
         item.text += delta;
         if (item.phase === "final_answer")
           this.schedule(itemId, state, () => this.stream(topic, state, item));
-        else {
-          this.headline(state, item.id, item.text, item.phase === "commentary");
-          await this.progress(topic, state);
-        }
-        return;
-      }
-      case "item/reasoning/summaryTextDelta": {
-        const state = this.ensure(event.params.threadId, event.params.turnId);
-        if (this.row(state.turn.id).completed_at !== null) return;
-        this.headline(
-          state,
-          event.params.itemId,
-          (
-            (state.safeHeadlines.get(event.params.itemId) ?? "") +
-            event.params.delta
-          ).slice(-1000),
-          true,
-        );
-        await this.progress(topic, state);
-        return;
-      }
-      case "item/commandExecution/outputDelta": {
-        const state = this.ensure(event.params.threadId, event.params.turnId);
-        if (this.row(state.turn.id).completed_at !== null) return;
-        const label =
-          event.params.delta.trim().split("\n").at(-1) || "Command running";
-        state.actions.set(event.params.itemId, label);
-        this.headline(state, event.params.itemId, label, true);
-        await this.progress(topic, state);
-        return;
-      }
-      case "turn/plan/updated": {
-        const state = this.ensure(event.params.threadId, event.params.turnId);
-        if (this.row(state.turn.id).completed_at !== null) return;
-        if (event.params.explanation)
-          this.headline(state, "plan", event.params.explanation, true);
-        for (const [i, step] of event.params.plan.entries())
-          state.actions.set(`plan:${i}`, `${step.status}: ${step.step}`);
-        await this.progress(topic, state);
         return;
       }
       case "turn/completed": {
@@ -346,16 +254,7 @@ export class Outputs {
         return;
       }
       case "error":
-        if (event.params.willRetry) {
-          const state = this.ensure(event.params.threadId, event.params.turnId);
-          this.headline(
-            state,
-            "retry",
-            `Retrying… ${this.redact(event.params.error.message)}`,
-          );
-          await this.progress(topic, state);
-          return;
-        }
+        if (event.params.willRetry) return;
         await this.notice(
           topic,
           `error:${event.params.turnId}:${hash(event.params.error.message)}`,
@@ -369,43 +268,6 @@ export class Outputs {
           `Model changed from ${event.params.fromModel} to ${event.params.toModel}.`,
         );
         return;
-    }
-  }
-  private action(state: Memory, item: ThreadItem): void {
-    let label: string | undefined;
-    switch (item.type) {
-      case "commandExecution":
-        label = item.command;
-        break;
-      case "fileChange":
-        label = `Files: ${item.changes.map((change) => change.path).join(", ")}`;
-        break;
-      case "mcpToolCall":
-        label = `${item.server}: ${item.tool}`;
-        break;
-      case "dynamicToolCall":
-        label = item.tool;
-        break;
-      case "plan":
-        label = item.text;
-        break;
-      case "webSearch":
-        label = "Web search";
-        break;
-      case "imageGeneration":
-        label = "Generating image";
-        break;
-      case "imageView":
-        label = `Viewing ${item.path}`;
-        break;
-    }
-    if (label) {
-      state.actions.set(item.id, label);
-      this.headline(state, item.id, label, true);
-    }
-    while (state.actions.size > 8) {
-      const first = state.actions.keys().next().value;
-      if (first !== undefined) state.actions.delete(first);
     }
   }
   private async quote(
@@ -591,7 +453,7 @@ export class Outputs {
   private interval(): number {
     const live = Number(
       this.store.get(
-        "SELECT (SELECT COUNT(*) FROM rendered_items r JOIN turns t ON t.turn_id=r.turn_id WHERE r.finalized_at IS NULL AND t.completed_at IS NULL)+(SELECT COUNT(*) FROM turns WHERE completed_at IS NULL AND progress_message_id IS NOT NULL) AS n",
+        "SELECT COUNT(*) AS n FROM rendered_items r JOIN turns t ON t.turn_id=r.turn_id WHERE r.finalized_at IS NULL AND t.completed_at IS NULL",
       )?.n ?? 1,
     );
     return Math.max(
@@ -640,77 +502,6 @@ export class Outputs {
     if (timer) clearTimeout(timer);
     this.timers.delete(key);
   }
-  private progressHtml(state: Memory): string {
-    const headline = this.redact(
-      state.headline.trim().split("\n")[0] ?? "Working…",
-    ).slice(0, 500);
-    const actions = [...state.actions.values()]
-      .slice(-8)
-      .map((line) => escapeHtml(this.redact(line).slice(0, 180)));
-    return `${escapeHtml(headline || "Working…")}${actions.length ? `\n<blockquote expandable>${actions.join("\n")}</blockquote>` : ""}`;
-  }
-  private async progress(topic: Topic, state: Memory): Promise<void> {
-    if (
-      this.config.telegram.progress === "off" ||
-      (!this.config.sync.mirror_external_turns &&
-        this.row(state.turn.id).started_by !== "telegram") ||
-      this.row(state.turn.id).completed_at !== null
-    )
-      return;
-    if (
-      this.store.get(
-        "SELECT 1 FROM sends WHERE owner_kind='progress' AND owner_id=? AND state='failed'",
-        state.turn.id,
-      )
-    )
-      return;
-    let row = this.row(state.turn.id);
-    const key = `progress:${state.turn.id}`;
-    if (row.progress_message_id === null) {
-      let sent: { message_id: number };
-      try {
-        sent = await this.sender.send<{ message_id: number }>(
-          "progress",
-          state.turn.id,
-          0,
-          topic.id,
-          {
-            method: "sendMessage",
-            params: {
-              message_thread_id: topic.message_thread_id,
-              text: this.progressHtml(state),
-              parse_mode: "HTML",
-            },
-            lane: 2,
-          },
-        );
-      } catch (error) {
-        console.error(
-          "Progress delivery failed; skipping progress",
-          state.turn.id,
-          this.redact(String(error)),
-        );
-        return;
-      }
-      this.store.run(
-        "UPDATE turns SET progress_message_id=? WHERE turn_id=?",
-        sent.message_id,
-        state.turn.id,
-      );
-      this.lastEdit.set(key, Date.now());
-    } else
-      this.schedule(key, state, async () => {
-        row = this.row(state.turn.id);
-        if (row.progress_message_id === null) return;
-        await this.sender.edit(
-          topic.id,
-          row.progress_message_id,
-          ++state.progressRevision,
-          { text: this.progressHtml(state), parse_mode: "HTML" },
-        );
-        this.lastEdit.set(key, Date.now());
-      });
-  }
   private recordCompletion(state: Memory): void {
     if (state.turn.status === "inProgress") return;
     this.store.transaction(() => {
@@ -726,7 +517,6 @@ export class Outputs {
         state.turn.id,
       );
     });
-    this.cancel(`progress:${state.turn.id}`);
     for (const item of state.items.values()) this.cancel(item.id);
   }
   private async finalize(
@@ -734,32 +524,6 @@ export class Outputs {
     state: Memory,
     item: AgentMessage,
   ): Promise<void> {
-    state.safeHeadlines.delete(item.id);
-    if (state.headlineItemId === item.id) {
-      state.headline = this.safeHeadline(state);
-      state.headlineItemId = null;
-      const progressId = this.row(state.turn.id).progress_message_id;
-      this.cancel(`progress:${state.turn.id}`);
-      if (progressId !== null && this.config.telegram.progress !== "off") {
-        try {
-          await this.sender.edit(
-            topic.id,
-            progressId,
-            ++state.progressRevision,
-            {
-              text: this.progressHtml(state),
-              parse_mode: "HTML",
-            },
-          );
-        } catch (error) {
-          console.error(
-            "Progress answer cleanup failed",
-            this.redact(String(error)),
-          );
-        }
-        this.lastEdit.set(`progress:${state.turn.id}`, Date.now());
-      }
-    }
     let row = this.renderRow(state, item);
     if (row.finalized_at !== null) return;
     this.cancel(item.id);
@@ -893,59 +657,13 @@ export class Outputs {
       }
     } finally {
       const row = this.row(state.turn.id);
-      try {
-        const progressSend = this.store.get<SendRow>(
-          "SELECT * FROM sends WHERE owner_kind='progress' AND owner_id=? AND seq=0",
-          state.turn.id,
-        );
-        const progressId =
-          row.progress_message_id ??
-          (progressSend?.state === "done"
-            ? (
-                JSON.parse(progressSend.result ?? "{}") as {
-                  message_id?: number;
-                }
-              ).message_id
-            : undefined);
-        if (progressId !== undefined && progressId !== null) {
-          if (this.config.telegram.progress_keep === "delete") {
-            try {
-              await this.sender.action(
-                "deleteMessage",
-                { message_id: progressId },
-                3,
-              );
-            } catch (error) {
-              console.error(
-                "Progress deletion failed",
-                this.redact(String(error)),
-              );
-            }
-          } else
-            await this.sender.edit(
-              topic.id,
-              progressId,
-              ++state.progressRevision,
-              {
-                text: escapeHtml(
-                  this.redact(
-                    this.safeHeadline(state).trim().split("\n")[0] || "Done.",
-                  ).slice(0, 500),
-                ),
-                parse_mode: "HTML",
-              },
-            );
-        }
-      } finally {
-        this.store.run(
-          "UPDATE topics SET last_activity_at=MAX(COALESCE(last_activity_at,0),?) WHERE id=?",
-          row.completed_at ?? Date.now(),
-          topic.id,
-        );
-        this.memory.delete(state.turn.id);
-        this.lastEdit.delete(`progress:${state.turn.id}`);
-        for (const item of state.items.values()) this.lastEdit.delete(item.id);
-      }
+      this.store.run(
+        "UPDATE topics SET last_activity_at=MAX(COALESCE(last_activity_at,0),?) WHERE id=?",
+        row.completed_at ?? Date.now(),
+        topic.id,
+      );
+      this.memory.delete(state.turn.id);
+      for (const item of state.items.values()) this.lastEdit.delete(item.id);
     }
   }
   private async readTurns(threadId: string): Promise<Turn[]> {
@@ -1030,7 +748,6 @@ export class Outputs {
       (item): item is AgentMessage =>
         item.type === "agentMessage" && item.phase === "final_answer",
     );
-    await this.progress(topic, state);
     if (last) {
       const row = this.renderRow(state, last);
       if (row.finalized_at === null) {
@@ -1130,13 +847,6 @@ export class Outputs {
       for (const id of numbers(rendered.message_ids))
         await this.sender.action("deleteMessage", { message_id: id }, 3);
     }
-    if (this.row(turn.id).progress_message_id !== null)
-      await this.sender.edit(
-        topic.id,
-        this.row(turn.id).progress_message_id as number,
-        ++state.progressRevision,
-        { text: "Earlier turn ran elsewhere and is not shown." },
-      );
     this.store.run(
       "UPDATE topics SET last_activity_at=MAX(COALESCE(last_activity_at,0),?) WHERE id=?",
       time(turn.completedAt),

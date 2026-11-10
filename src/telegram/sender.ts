@@ -52,9 +52,7 @@ export class Sender {
     spec: SendSpec,
   ): Promise<T> {
     return this.locks.run(`${kind}:${owner}:${seq}`, async () => {
-      const small = ["notice", "transcript", "get_reply", "progress"].includes(
-        kind,
-      );
+      const small = ["notice", "transcript", "get_reply"].includes(kind);
       const row = this.store.sendIntent(
         kind,
         owner,

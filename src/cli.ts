@@ -81,6 +81,7 @@ async function main(): Promise<void> {
   process.once("SIGTERM", () => void stop());
   try {
     await runtime.start();
+    throw await runtime.failure;
   } catch (error) {
     console.error(
       error instanceof Error ? error.message : "ctc startup failed",

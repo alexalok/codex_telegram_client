@@ -11,7 +11,7 @@ import { Files } from "./files/index.js";
 import { Requests } from "./requests/index.js";
 import { KeyedWorkers, type Store } from "./store/index.js";
 import { Sync, type Topic } from "./sync/index.js";
-import { Poller } from "./telegram/poller.js";
+import { Poller, PollingConflict } from "./telegram/poller.js";
 import type { Sender } from "./telegram/sender.js";
 import {
   type Callback,
@@ -24,6 +24,10 @@ import { type InputRow, Inputs } from "./turns/input.js";
 import { Outputs } from "./turns/output.js";
 import { Voice } from "./voice/index.js";
 export class ClientRuntime {
+  private reportFailure!: (error: Error) => void;
+  readonly failure = new Promise<Error>((resolve) => {
+    this.reportFailure = resolve;
+  });
   readonly sync: Sync;
   readonly inputs: Inputs;
   readonly outputs: Outputs;
@@ -743,6 +747,10 @@ export class ClientRuntime {
         await this.poller.run(this.controller.signal);
       } catch (error) {
         if (this.stopping) return;
+        if (error instanceof PollingConflict) {
+          this.reportFailure(error);
+          return;
+        }
         this.log(error);
         await delay(1000, undefined, { signal: this.controller.signal }).catch(
           () => {},

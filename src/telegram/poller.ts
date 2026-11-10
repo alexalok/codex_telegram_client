@@ -4,6 +4,11 @@ import { KeyedWorkers, type Store } from "../store/index.js";
 import { type BotApi, BotError } from "./api.js";
 import { service, topicThreadId, type Update } from "./types.js";
 export const topicKey = topicThreadId;
+export class PollingConflict extends Error {
+  constructor() {
+    super("Another client is polling this bot token; stopping");
+  }
+}
 export class Poller {
   readonly workers = new KeyedWorkers();
   private polling = false;
@@ -184,18 +189,27 @@ export class Poller {
       }),
     );
   }
-  private fetch(timeout: number, signal?: AbortSignal): Promise<Update[]> {
-    return this.api.call(
-      "getUpdates",
-      {
-        offset: Number(this.store.getState("last_update_id") ?? -1) + 1,
-        limit: 100,
-        timeout,
-        allowed_updates: ["message", "callback_query"],
-      },
-      undefined,
-      signal,
-    );
+  private async fetch(
+    timeout: number,
+    signal?: AbortSignal,
+  ): Promise<Update[]> {
+    try {
+      return await this.api.call<Update[]>(
+        "getUpdates",
+        {
+          offset: Number(this.store.getState("last_update_id") ?? -1) + 1,
+          limit: 100,
+          timeout,
+          allowed_updates: ["message", "callback_query"],
+        },
+        undefined,
+        signal,
+      );
+    } catch (error) {
+      if (error instanceof BotError && error.code === 409)
+        throw new PollingConflict();
+      throw error;
+    }
   }
   async run(signal: AbortSignal): Promise<void> {
     if (this.polling) throw Error("Poller already running");
@@ -212,6 +226,7 @@ export class Poller {
           );
         } catch (error) {
           if (signal.aborted) return;
+          if (error instanceof PollingConflict) throw error;
           const wait =
             error instanceof BotError && error.code === 429
               ? Math.max(1, error.retryAfter) * 1000

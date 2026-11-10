@@ -550,8 +550,8 @@ the HTTP path in §8.1. See the §15.13 evidence and links in protocol-notes.md.
 ## 9. Output: notifications → Telegram
 
 9.1 Send queue. One queue per chat, four lanes: (1) final answer, approvals,
-questions, errors; (2) new progress/transcript/notice messages, backfill topic
-creation; (3) streaming and progress edits; (4) icon edits, reactions, typing.
+questions, errors; (2) transcript/notice messages, backfill topic
+creation; (3) streaming answer edits; (4) icon edits, reactions, typing.
 Three token buckets: sends (`telegram.group_messages_per_minute`, default 18), edits
 (`telegram.edits_per_minute`, default 60), presence (`telegram.presence_per_minute`,
 default 60, since Telegram does not state whether chat actions and reactions
@@ -566,9 +566,7 @@ Classification uses `phase` (§3.11): `final_answer` → final; `commentary` →
 commentary; `partial_answer` and `null` → undetermined. A turn runs in _phase mode_
 when any completed agent message carries a non-null phase. A null phase at
 `item/started` never decides the mode; fallback is determined from completed
-items. When a progress item is finalized, remove it from the headline and restore
-the last non-answer headline (reasoning/commentary/action, or "Done"). A collapsed
-progress message never contains final-answer text.
+items. Commentary and undetermined items are not displayed while the turn runs.
 Only final answers get their own Telegram message(s), produced by one idempotent
 `finalizeItem(turn, item)` function that renders, chunks, registers files and
 native images (§9.6–9.7), records `rendered_items` / `output_media`, and sets
@@ -584,21 +582,18 @@ It runs:
   `partial_answer` items; if so, the trailing run of undetermined items is
   concatenated and finalized as one.
 
-Interrupted or failed turns promote nothing: the last commentary stays in the
-collapsed progress message and §9.5 posts the status line. Undetermined and
-commentary items are shown as the latest line of the turn's progress message
-(§9.4) while the turn runs, are never scanned for paths, and are not shown at
-all when `progress = "off"`.
+Interrupted or failed turns promote nothing; §9.5 posts the status line.
+Commentary and undetermined items are never scanned for paths unless promoted
+to a final answer by the completion rule above.
 
 9.3 Streaming. If `item/started` already identifies a final-answer item, it creates a
 placeholder and a `rendered_items` row; deltas are flushed by `editMessageText` on an
 interval derived from the edit bucket: `60 s × live_editable_messages /
 edits_per_minute`, floor `telegram.stream_edit_interval_ms` (default 1500), where live
-editable messages include progress messages of running turns. On live 0.164.0
-phase is normally unknown until completion: deltas update progress and a completed
-final is delivered once while its provisional progress text is removed. In fallback mode
-the final answer is not streamed: deltas update the progress message and the
-answer is posted whole at promotion. Before each edit, open Markdown constructs
+editable messages are the streamed final answers of running turns. On live 0.164.0
+phase is normally unknown until completion: deltas remain undisplayed and a
+completed final is delivered once. In fallback mode the final answer is not
+streamed; it is posted whole at promotion. Before each edit, open Markdown constructs
 are closed so the HTML is valid. `finalizeItem` renders from the item alone and
 edits the messages in `rendered_items`, adding continuations as needed, so a
 renderer that missed every delta still produces the right result. Text over 4096
@@ -607,15 +602,14 @@ hard split on a code point boundary outside tags and entities; each chunk is
 independently valid HTML. If Telegram rejects the HTML, the chunk is sent as plain
 text.
 
-9.4 Progress. `telegram.progress = "off"` by default: the typing indicator is the
-activity signal; final answers and interrupted/failed status lines remain enabled.
-Opt-in `"compact"` sends one progress message per turn, lane 3, holding the latest commentary
-or reasoning headline and the last 8 actions in an expandable blockquote; on
-`turn/completed` deleted (`progress_keep = "delete"`, default) or collapsed to one line
-(`"collapse"`). A failed progress deletion is logged and does not fail turn finalization.
+9.4 Activity. There are no progress messages or progress configuration keys.
+The typing indicator is the activity signal. Commentary and undetermined items
+are not shown while the turn runs; final answers and interrupted/failed status
+lines remain enabled. Any future progress UI will edit the streamed answer itself.
 
 9.5 Turn end and errors. Non-completed `turn/completed` statuses post one line.
-Thread-scoped `error` notifications are posted with tokens redacted. `model/rerouted`
+Terminal thread-scoped `error` notifications are posted with tokens redacted;
+retryable errors do not create messages. `model/rerouted`
 posts one line. Rate limits only via `/status`.
 
 9.6 Local paths in output. Processed inside `finalizeItem` (§9.2), so once per final
@@ -689,12 +683,12 @@ entity cannot contain spaces, dots or hyphens, and tapping `/get` in
 something (`sendMessage`, `sendDocument`, `sendPhoto`, `forwardMessages`,
 `createForumTopic`) is a `sends` row owned by the unit that can regenerate it:
 `owner_kind ∈ {final_item, output_media, topic_create, topic_forward, notice,
-transcript, progress, request, get_reply}` with `owner_id` and a `seq` for owners
+transcript, request, get_reply}` with `owner_id` and a `seq` for owners
 that send several messages; `UNIQUE(owner_kind, owner_id, seq)` means a logical
 send can never get a second row. Owners whose data lives in another table
 (`final_item` → `rendered_items`, `output_media`, `topic_*` → `topics`, `request` →
 `server_requests`) regenerate from it; the small owners (`notice`, `transcript`,
-`get_reply`, `progress`) store their text and target in `sends.payload` so a restart
+`get_reply`) store their text and target in `sends.payload` so a restart
 can replay them verbatim. The owner row references `sends.id` before the call is
 made. States: `pending` (row created, call not made) → `in_flight` (`attempts += 1` in
 the same transaction, just before the call) → `done` (result persisted on the
@@ -735,7 +729,9 @@ fail). Scenario 17 covers both sides of the send/commit window.
 9.9 Approvals and questions. Optional `codex.approvals_reviewer` is passed as
 `approvalsReviewer` on thread start and resume; unset preserves the daemon default.
 This applies to every mapped thread, including app/CLI threads, for as long as
-this client resumes them. Set `"user"` to route approval requests to the client instead of automatic review.
+this client resumes them. Unset keeps the daemon's reviewer: auto-review handles
+some requests itself and forwards delegated requests to connected clients as cards.
+Optionally set `"user"` to send every approval to Telegram.
 Each server request is stored in `server_requests`
 with a local short id for callback data (`a:<local_id>:<n>`). Rendering and
 responses are method-specific adapters over the generated types:
@@ -780,7 +776,11 @@ on resume, the new request replaces the stale message in place.
 ignored; for General openers the target is the forwarded copy.
 `sendChatAction(typing)` every 4 s while a turn runs. Both switchable.
 
-9.11 Update journal and downtime drain. Every `getUpdates` result is written to
+9.11 Update journal and downtime drain. A `getUpdates` HTTP 409 conflict is fatal:
+log "Another client is polling this bot token; stopping" once, drain workers,
+close the Codex socket and SQLite store, and exit nonzero. Transport and 5xx
+errors continue retrying with backoff; 429 respects `retry_after`.
+Every `getUpdates` result is written to
 `updates(update_id PK, json, received_at, state)` in the same transaction that
 advances `last_update_id` and `last_poll_at`; nothing is acknowledged to Telegram that
 is not on disk (secret replies are journaled redacted, §9.9). Processing is
@@ -813,8 +813,6 @@ environment variables named in the file. Required: `telegram.token_env`,
 token_env = "CTC_TELEGRAM_TOKEN"
 chat_id = -1001234567890
 allowed_user_ids = [12345678]
-progress = "off"                    # off (default) | compact (opt-in)
-progress_keep = "delete"            # delete (default) | collapse
 stream_edit_interval_ms = 1500      # floor; actual interval derives from edits_per_minute
 group_messages_per_minute = 18
 edits_per_minute = 60
@@ -909,7 +907,7 @@ sends         id INTEGER PK, owner_kind TEXT, owner_id TEXT, seq INTEGER, topic_
               result TEXT NULL (JSON: message ids / topic id), created_at, finished_at NULL,
               UNIQUE(owner_kind, owner_id, seq)
 turns         turn_id TEXT PK, thread_id TEXT, started_by TEXT, mode TEXT (phase | fallback),
-              progress_message_id INTEGER NULL, started_at, completed_at NULL, status TEXT NULL,
+              started_at, completed_at NULL, status TEXT NULL,
               finalize_pending INTEGER DEFAULT 0
 rendered_items item_id TEXT PK, thread_id, turn_id, send_ids TEXT (JSON), message_ids TEXT (JSON),
               last_text_hash TEXT, revision INTEGER, finalized_at INTEGER NULL
@@ -946,7 +944,7 @@ when upgrading Codex on the host. No CI dependency on a Codex binary.
 | Long button labels (#20)                          | §9.9                                                         |
 | Persistent typing (#22)                           | §9.10                                                        |
 | Busy-message steering and `/queue` (#21)          | `turns.busy_policy`                                          |
-| Rich replies and collapsed progress (#23)         | §9.2–9.4                                                     |
+| Rich replies and typing activity (#23)         | §9.2–9.4                                                     |
 | Shared Codex server (#25)                         | The only mode (§5)                                           |
 | Preserve session on effort change (#26)           | `thread/settings/update`                                     |
 | Captionless images (#27)                          | §7.2                                                         |
@@ -982,7 +980,7 @@ contradicted assumption updates this document before dependent code.
    `turn/steer` and `clientUserMessageId`; `thread/queue/list` contents until a
    submission starts; app skill frame shape.
 7. `render/` and output: phase and fallback modes, `finalizeItem` with
-   `finalized_at`, streaming with revisions, chunking, HTML validity, progress, turn
+   `finalized_at`, streaming with revisions, chunking, HTML validity, typing activity, turn
    end, recovery (§9.8). _Verify:_ phases emitted by the default models, `null` and
    `partial_answer` mixing within a turn, whether an answer can span several
    `partial_answer` items, `partial_answer` presentation in the app.
@@ -1081,7 +1079,7 @@ with a budget model calibrated by §15.4; fault injection where stated.
     notice, no retry. With `retry_uncertain = true` → configuration is rejected with the verified
     response-before-history reason; neither a start nor a steer is retried.
 19. Five topics streaming with 30 commentary items each → final answers arrive
-    within the fake's budget, no 429; commentary shows in progress messages only.
+    within the fake's budget, no 429; commentary is not displayed; typing indicates activity.
     A fallback-mode turn (null phases) → answer posted at `turn/completed`, not
     streamed; a phase-mode turn whose last message has `phase: null` → that message
     is finalized at `turn/completed`; an interrupted turn → no answer promoted.
@@ -1145,9 +1143,8 @@ not found" means deleted and triggers the usual archive intent. These calls use
 the shared edit bucket (default 60/minute): a 60-second tick adds at most five
 edits by default, reducing capacity available to streaming/topic mutations.
 
-Create a "Working…" progress message at turn start for Telegram and mirrored
-external turns; retryable errors replace its headline with "retrying: …" rather
-than creating a message. Transient daemon "paginated_threads/list_turns is not
+Progress messages have been removed; typing alone indicates activity. Retryable
+errors do not create messages. Transient daemon "paginated_threads/list_turns is not
 supported yet" errors are deferred for five minutes per thread/global scope,
 logged once per episode and reset on reconnect; never resume an archived thread
 or one with `desired_archived=true`. Doctor warns about allowed roots/default cwd

@@ -13,8 +13,6 @@ export function loadConfig(
       "token_env",
       "chat_id",
       "allowed_user_ids",
-      "progress",
-      "progress_keep",
       "stream_edit_interval_ms",
       "group_messages_per_minute",
       "edits_per_minute",
@@ -139,11 +137,6 @@ export function loadConfig(
       token_env: tokenEnv,
       chat_id: chat,
       allowed_user_ids: users as number[],
-      progress: choice("telegram", "progress", "off", ["compact", "off"]),
-      progress_keep: choice("telegram", "progress_keep", "delete", [
-        "collapse",
-        "delete",
-      ]),
       stream_edit_interval_ms: num("telegram", "stream_edit_interval_ms", 1500),
       group_messages_per_minute: num(
         "telegram",

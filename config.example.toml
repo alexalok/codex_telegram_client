@@ -2,8 +2,6 @@
 token_env = "CTC_TELEGRAM_TOKEN"
 chat_id = -1001234567890
 allowed_user_ids = [12345678]
-progress = "off"                    # off (default) | compact (opt-in)
-progress_keep = "delete"            # delete (default) | collapse
 stream_edit_interval_ms = 1500      # floor; actual interval derives from edits_per_minute
 group_messages_per_minute = 18
 edits_per_minute = 60

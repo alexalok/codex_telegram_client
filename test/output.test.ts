@@ -62,9 +62,8 @@ function validHtml(html: string): void {
   assert.deepEqual(stack, []);
   assert.ok(stripHtml(html).length <= 4096);
 }
-async function setup(progress: "compact" | "off" = "off") {
+async function setup() {
   const h = await harness();
-  h.config.telegram.progress = progress;
   const sync = new Sync(h.store, h.client, h.sender, h.config);
   let output = new Outputs(h.store, h.client, h.sender, sync, h.config);
   const histories = new Map<string, Turn[]>();
@@ -482,8 +481,8 @@ test("S19_fallback_mixed_phase_and_interrupted_turns_promote_only_allowed_final_
   }
 });
 
-test("S19_five_topics_thirty_commentaries_keep_progress_compact_and_finish_without_429", async () => {
-  const h = await setup("compact");
+test("S19_five_topics_thirty_commentaries_are_hidden_and_finish_without_429", async () => {
+  const h = await setup();
   try {
     await Promise.all(
       Array.from({ length: 5 }, async (_, n) => {
@@ -523,7 +522,7 @@ test("S19_five_topics_thirty_commentaries_keep_progress_compact_and_finish_witho
     );
     assert.equal(
       h.botCalls.filter((x) => x.method === "sendMessage").length,
-      10,
+      5,
     );
     assert.equal(
       h.store.get("SELECT COUNT(*) AS n FROM sends WHERE attempts>1")?.n,
@@ -768,77 +767,6 @@ test("Telegram clientId arriving before the start RPC response corrects ownershi
   }
 });
 
-test("Progress keeps only eight actions, throttles streaming, and collapses after completion", async () => {
-  const h = await setup("compact");
-  h.config.telegram.progress_keep = "collapse";
-  try {
-    h.config.telegram.stream_edit_interval_ms = 1;
-    h.config.telegram.edits_per_minute = 60000;
-    h.topic();
-    await h.emit("turn/started", {
-      threadId: "thread",
-      turn: turn("t", [], false),
-    });
-    await h.emit("item/completed", {
-      threadId: "thread",
-      turnId: "t",
-      item: agent("c", "Working", "commentary"),
-    });
-    const plan = Array.from({ length: 12 }, (_, i) => ({
-      step: `step-${i}`,
-      status: "pending",
-    }));
-    await h.emit("turn/plan/updated", {
-      threadId: "thread",
-      turnId: "t",
-      explanation: "Plan",
-      plan,
-    });
-    for (
-      let i = 0;
-      i < 100 &&
-      !h.botCalls.some((x) => String(x.params.text).includes("step-11"));
-      i++
-    )
-      await new Promise((resolve) => setTimeout(resolve, 2));
-    const progress = h.botCalls.findLast((x) =>
-      String(x.params.text).includes("step-11"),
-    );
-    assert.ok(progress);
-    assert.ok(String(progress.params.text).includes("<blockquote expandable>"));
-    assert.ok(!String(progress.params.text).includes("step-3\n"));
-    assert.equal(
-      (String(progress.params.text).match(/step-/g) ?? []).length,
-      8,
-    );
-    await h.emit("item/started", {
-      threadId: "thread",
-      turnId: "t",
-      item: agent("a", ""),
-    });
-    await h.emit("item/agentMessage/delta", {
-      threadId: "thread",
-      turnId: "t",
-      itemId: "a",
-      delta: "**streaming",
-    });
-    for (
-      let i = 0;
-      i < 100 && !h.botCalls.some((x) => x.params.text === "<b>streaming</b>");
-      i++
-    )
-      await new Promise((resolve) => setTimeout(resolve, 2));
-    assert.ok(h.botCalls.some((x) => x.params.text === "<b>streaming</b>"));
-    await h.emit("turn/completed", {
-      threadId: "thread",
-      turn: turn("t", [agent("a", "Final")]),
-    });
-    assert.equal(h.botCalls.at(-1)?.params.text, "Plan");
-  } finally {
-    await h.close();
-  }
-});
-
 test("S3_backfill_200_threads_creates_topics_without_replaying_historical_turns", async () => {
   const h = await setup();
   try {
@@ -1005,38 +933,6 @@ test("review3_deleted_final_is_terminal_and_final_edits_use_lane_one", async () 
   }
 });
 
-test("review3_failed_progress_is_skipped_and_completion_always_advances_watermark", async () => {
-  const h = await setup("compact");
-  try {
-    h.topic();
-    h.setBotHandler((method) => {
-      if (method === "sendMessage") throw Error("Bad Request: cannot send");
-    });
-    for (const id of ["c1", "c2"])
-      await h.emit("item/completed", {
-        threadId: "thread",
-        turnId: "t",
-        item: agent(id, "thinking", "commentary"),
-      });
-    assert.equal(
-      h.botCalls.filter((c) => c.method === "sendMessage").length,
-      1,
-    );
-    await assert.rejects(
-      h.emit("turn/completed", {
-        threadId: "thread",
-        turn: turn("t", [agent("a", "answer", null)]),
-      }),
-    );
-    assert.equal(
-      h.store.get("SELECT last_activity_at FROM topics")?.last_activity_at,
-      100000,
-    );
-  } finally {
-    await h.close();
-  }
-});
-
 test("review3_terminal_error_is_not_repeated_and_model_reroute_is_visible", async () => {
   const h = await setup();
   try {
@@ -1078,9 +974,8 @@ test("review3_terminal_error_is_not_repeated_and_model_reroute_is_visible", asyn
   }
 });
 
-test("review3_failed_media_does_not_fail_text_or_prevent_progress_collapse", async () => {
-  const h = await setup("compact");
-  h.config.telegram.progress_keep = "collapse";
+test("review3_failed_media_does_not_fail_text_or_prevent_completion", async () => {
+  const h = await setup();
   try {
     const topic = h.topic();
     const files = new Files(h.store, h.sender, h.config);
@@ -1113,15 +1008,14 @@ test("review3_failed_media_does_not_fail_text_or_prevent_progress_collapse", asy
         String(c.params.text).includes("could not be delivered"),
       ),
     );
-    assert.equal(h.botCalls.at(-1)?.params.text, "Last headline");
+    assert.equal(h.botCalls.at(-1)?.params.text, "Answer survived");
   } finally {
     await h.close();
   }
 });
 
-test("live_null_started_waits_for_completed_phase_and_restores_nonanswer_progress", async () => {
-  const h = await setup("compact");
-  h.config.telegram.progress_keep = "collapse";
+test("live_null_started_waits_for_completed_phase_without_showing_undetermined_text", async () => {
+  const h = await setup();
   try {
     h.topic();
     h.config.telegram.stream_edit_interval_ms = 1;
@@ -1165,27 +1059,7 @@ test("live_null_started_waits_for_completed_phase_and_restores_nonanswer_progres
       itemId: "answer",
       delta: "The final answer",
     });
-    const progressId = h.store.get(
-      "SELECT progress_message_id FROM turns WHERE turn_id='live'",
-    )?.progress_message_id;
-    for (
-      let i = 0;
-      i < 100 &&
-      !h.botCalls.some(
-        (c) =>
-          c.params.message_id === progressId &&
-          c.params.text === "The final answer",
-      );
-      i++
-    )
-      await new Promise((resolve) => setTimeout(resolve, 2));
-    assert.ok(
-      h.botCalls.some(
-        (c) =>
-          c.params.message_id === progressId &&
-          c.params.text === "The final answer",
-      ),
-    );
+    assert.equal(h.botCalls.length, 0);
     await h.emit("item/completed", {
       threadId: "thread",
       turnId: "live",
@@ -1196,11 +1070,6 @@ test("live_null_started_waits_for_completed_phase_and_restores_nonanswer_progres
         "SELECT finalized_at FROM rendered_items WHERE item_id='answer'",
       )?.finalized_at,
     );
-    assert.equal(
-      h.botCalls.findLast((c) => c.params.message_id === progressId)?.params
-        .text,
-      "Checking the workspace",
-    );
     await h.emit("turn/completed", {
       threadId: "thread",
       turn: turn("live", [
@@ -1208,11 +1077,6 @@ test("live_null_started_waits_for_completed_phase_and_restores_nonanswer_progres
         agent("answer", "The final answer", "final_answer"),
       ]),
     });
-    assert.equal(
-      h.botCalls.findLast((c) => c.params.message_id === progressId)?.params
-        .text,
-      "Checking the workspace",
-    );
     assert.equal(
       h.botCalls.filter(
         (c) =>
@@ -1225,9 +1089,8 @@ test("live_null_started_waits_for_completed_phase_and_restores_nonanswer_progres
   }
 });
 
-test("live_completed_nonnull_promotes_fallback_and_null_answers_never_collapse_into_progress", async () => {
-  const h = await setup("compact");
-  h.config.telegram.progress_keep = "collapse";
+test("live_completed_nonnull_promotes_fallback_and_delivers_only_final_answers", async () => {
+  const h = await setup();
   try {
     h.topic();
     await h.emit("turn/started", {
@@ -1269,7 +1132,7 @@ test("live_completed_nonnull_promotes_fallback_and_null_answers_never_collapse_i
         agent("final", "Classified final", "final_answer"),
       ]),
     });
-    assert.equal(h.botCalls.at(-1)?.params.text, "Done.");
+    assert.equal(h.botCalls.at(-1)?.params.text, "Classified final");
     await h.emit("turn/started", {
       threadId: "thread",
       turn: turn("fallback", [], false),
@@ -1283,63 +1146,14 @@ test("live_completed_nonnull_promotes_fallback_and_null_answers_never_collapse_i
       threadId: "thread",
       turn: turn("fallback", [agent("null-final", "Fallback answer", null)]),
     });
-    assert.equal(h.botCalls.at(-1)?.params.text, "Done.");
-  } finally {
-    await h.close();
-  }
-});
-
-test("live_stalled_turn_has_immediate_working_progress_and_retry_updates_same_message", async () => {
-  const h = await setup("compact");
-  try {
-    h.topic();
-    h.config.telegram.stream_edit_interval_ms = 1;
-    h.config.telegram.edits_per_minute = 60000;
-    await h.emit("turn/started", {
-      threadId: "thread",
-      turn: turn("stall", [], false),
-    });
-    assert.equal(h.botCalls.at(-1)?.params.text, "Working…");
-    const before = h.botCalls.filter((c) => c.method === "sendMessage").length;
-    await h.emit("error", {
-      threadId: "thread",
-      turnId: "stall",
-      willRetry: true,
-      error: {
-        message: "Connection interrupted",
-        codexErrorInfo: null,
-        additionalDetails: null,
-      },
-    });
-    for (
-      let i = 0;
-      i < 100 &&
-      !h.botCalls.some((c) => String(c.params.text).startsWith("Retrying"));
-      i++
-    )
-      await new Promise((resolve) => setTimeout(resolve, 2));
-    assert.ok(
-      h.botCalls.some(
-        (c) =>
-          c.method === "editMessageText" &&
-          String(c.params.text).startsWith("Retrying"),
-      ),
-    );
-    assert.equal(
-      h.botCalls.filter((c) => c.method === "sendMessage").length,
-      before,
-    );
-    assert.equal(
-      h.store.all("SELECT * FROM sends WHERE owner_kind='notice'").length,
-      0,
-    );
+    assert.equal(h.botCalls.at(-1)?.params.text, "Fallback answer");
   } finally {
     await h.close();
   }
 });
 
 test("live_pending_archive_and_transient_cooldown_block_output_recovery", async () => {
-  const h = await setup("compact");
+  const h = await setup();
   try {
     const topic = h.topic();
     h.store.run(
@@ -1369,129 +1183,45 @@ test("live_pending_archive_and_transient_cooldown_block_output_recovery", async 
   }
 });
 
-test("live_progress_respects_external_mirroring_and_starts_after_local_client_id", async () => {
-  const h = await setup("compact");
-  try {
-    const topic = h.topic();
-    h.config.sync.mirror_external_turns = false;
-    await h.emit("turn/started", {
-      threadId: "thread",
-      turn: turn("external", [], false),
-    });
-    assert.equal(h.botCalls.length, 0);
-    h.store.run(
-      "INSERT INTO inputs(topic_id,user_id,client_user_message_id,state,created_at) VALUES (?,7,'local-id','in_flight',0)",
-      topic.id,
-    );
-    await h.emit("item/started", {
-      threadId: "thread",
-      turnId: "external",
-      item: user("user", "hello", "local-id"),
-    });
-    assert.equal(h.botCalls.at(-1)?.params.text, "Working…");
-    assert.equal(
-      h.store.get("SELECT started_by FROM turns WHERE turn_id='external'")
-        ?.started_by,
-      "telegram",
-    );
-  } finally {
-    await h.close();
-  }
-});
-
-test("live_reasoning_progress_is_not_prefixed_with_unknown_answer_delta", async () => {
-  const h = await setup("compact");
-  h.config.telegram.progress_keep = "collapse";
+test("identified_final_answer_streams_deltas_without_progress_messages", async () => {
+  const h = await setup();
   try {
     h.topic();
-    await h.emit("turn/started", {
-      threadId: "thread",
-      turn: turn("reason", [], false),
-    });
+    h.config.telegram.stream_edit_interval_ms = 1;
+    h.config.telegram.edits_per_minute = 60000;
     await h.emit("item/started", {
       threadId: "thread",
-      turnId: "reason",
-      item: agent("answer", "", null),
+      turnId: "t",
+      item: agent("a", ""),
     });
     await h.emit("item/agentMessage/delta", {
       threadId: "thread",
-      turnId: "reason",
-      itemId: "answer",
-      delta: "Answer text",
+      turnId: "t",
+      itemId: "a",
+      delta: "**streamed answer",
     });
-    await h.emit("item/reasoning/summaryTextDelta", {
-      threadId: "thread",
-      turnId: "reason",
-      itemId: "reasoning",
-      delta: "Checking",
-      summaryIndex: 0,
-    });
-    await h.emit("item/reasoning/summaryTextDelta", {
-      threadId: "thread",
-      turnId: "reason",
-      itemId: "reasoning",
-      delta: " details",
-      summaryIndex: 0,
-    });
+    for (
+      let i = 0;
+      i < 100 && !h.botCalls.some((c) => c.method === "editMessageText");
+      i++
+    )
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    assert.equal(
+      h.botCalls.findLast((c) => c.method === "editMessageText")?.params.text,
+      "<b>streamed answer</b>",
+    );
     await h.emit("turn/completed", {
       threadId: "thread",
-      turn: turn("reason", [agent("answer", "Answer text", null)]),
+      turn: turn("t", [agent("a", "Final")]),
     });
-    assert.equal(h.botCalls.at(-1)?.params.text, "Checking details");
-  } finally {
-    await h.close();
-  }
-});
-
-test("live_progress_deletes_by_default_and_delete_failure_does_not_fail_finalization", async () => {
-  const h = await setup("compact");
-  try {
-    assert.equal(h.config.telegram.progress_keep, "delete");
-    h.topic();
-    for (const [i, failure] of [
-      null,
-      "Bad Request: message to delete not found",
-      "Bad Request: message can't be deleted",
-    ].entries()) {
-      const id = `delete-${i}`;
-      await h.emit("turn/started", {
-        threadId: "thread",
-        turn: turn(id, [], false),
-      });
-      const progressId = h.store.get(
-        "SELECT progress_message_id FROM turns WHERE turn_id=?",
-        id,
-      )?.progress_message_id;
-      assert.ok(progressId);
-      h.setBotHandler((method) => {
-        if (method === "deleteMessage" && failure) throw Error(failure);
-      });
-      await h.emit("turn/completed", {
-        threadId: "thread",
-        turn: turn(id, [agent(`answer-${i}`, "Final answer")]),
-      });
-      assert.ok(
-        h.botCalls.some(
-          (c) =>
-            c.method === "deleteMessage" && c.params.message_id === progressId,
-        ),
-      );
-      assert.equal(
-        h.store.get("SELECT finalize_pending FROM turns WHERE turn_id=?", id)
-          ?.finalize_pending,
-        0,
-      );
-      assert.ok(
-        h.store.get(
-          "SELECT finalized_at FROM rendered_items WHERE item_id=?",
-          `answer-${i}`,
-        )?.finalized_at,
-      );
-      assert.equal(
-        h.store.get("SELECT last_activity_at FROM topics")?.last_activity_at,
-        100000,
-      );
-    }
+    assert.equal(
+      h.botCalls.findLast((c) => c.method === "editMessageText")?.params.text,
+      "Final",
+    );
+    assert.equal(
+      h.botCalls.filter((c) => c.method === "sendMessage").length,
+      1,
+    );
   } finally {
     await h.close();
   }

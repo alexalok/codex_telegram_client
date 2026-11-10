@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { loadConfig } from "../src/config/index.js";
 import { Store } from "../src/store/index.js";
+import { migrations } from "../src/store/schema.js";
 
 test("journal and offset are atomic; transaction rollback preserves both", () => {
   const dir = mkdtempSync(join(tmpdir(), "ctc-store-"));
@@ -169,4 +171,43 @@ test("approval reviewer configuration accepts supported values and rejects unkno
       }),
     /codex.approvals_reviewer: unsupported value/,
   );
+});
+
+test("removed_progress_options_are_unknown_and_old_database_is_migrated", () => {
+  const base =
+    '[telegram]\ntoken_env="T"\nchat_id=-100\nallowed_user_ids=[7]\n';
+  for (const key of ["progress", "progress_keep"])
+    assert.throws(
+      () => loadConfig(`${base}${key}="off"`, { T: "s" }),
+      new RegExp(`Unknown config key telegram.${key}`),
+    );
+  const dir = mkdtempSync(join(tmpdir(), "ctc-progress-migration-"));
+  const path = join(dir, "state.db");
+  const old = new DatabaseSync(path);
+  old.exec(migrations.slice(0, -1).join("\n"));
+  old.exec(`PRAGMA user_version=${migrations.length - 1}`);
+  old.exec(
+    "INSERT INTO turns(turn_id,thread_id,started_by,started_at,progress_message_id) VALUES('turn','thread','telegram',1,99)",
+  );
+  old.exec(
+    "INSERT INTO sends(owner_kind,owner_id,seq,state,payload,created_at) VALUES('progress','turn',0,'pending','{}',1)",
+  );
+  old.close();
+  const db = new Store(path);
+  try {
+    assert.ok(
+      !db
+        .all("PRAGMA table_info(turns)")
+        .some((column) => column.name === "progress_message_id"),
+    );
+    assert.equal(
+      db.get("SELECT thread_id FROM turns WHERE turn_id='turn'")?.thread_id,
+      "thread",
+    );
+    assert.equal(db.get("SELECT state FROM sends")?.state, "failed");
+    assert.equal(db.get("SELECT payload FROM sends")?.payload, null);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true });
+  }
 });
