@@ -7,6 +7,7 @@ Type=simple
 ExecStart=%h/.local/bin/ctc
 EnvironmentFile=%h/.config/codex_telegram_client/environment
 Restart=on-failure
+RestartPreventExitStatus=3
 RestartSec=5
 UMask=0077
 

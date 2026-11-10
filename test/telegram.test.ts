@@ -287,14 +287,24 @@ test("polling_conflict_fails_once_without_retry", async () => {
     const poller = new Poller(store, api, [7], 42);
     await assert.rejects(
       poller.run(new AbortController().signal),
-      /Another client is polling this bot token; stopping/,
+      /Telegram polling conflict: Conflict: terminated by other getUpdates request; stopping/,
     );
     assert.equal(calls, 1);
     await assert.rejects(
       poller.drainStartup(),
-      /Another client is polling this bot token; stopping/,
+      /Telegram polling conflict: Conflict: terminated by other getUpdates request; stopping/,
     );
     assert.equal(calls, 2);
+    api.call = async () => {
+      throw new BotError(
+        409,
+        "Conflict: can't use getUpdates method while webhook is active",
+      );
+    };
+    await assert.rejects(
+      poller.run(new AbortController().signal),
+      /Telegram polling conflict: Conflict: can't use getUpdates method while webhook is active; stopping/,
+    );
   } finally {
     store.close();
   }

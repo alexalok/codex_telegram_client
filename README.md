@@ -182,9 +182,10 @@ approval to Telegram. This applies to all mapped threads the client resumes,
 including app and CLI threads.
 
 Only one client may poll a bot token. A `getUpdates` conflict (HTTP 409) logs
-"Another client is polling this bot token; stopping", shuts down cleanly and exits
-nonzero. Stop the other poller before restarting. Transport and server errors
-continue retrying with backoff.
+"Telegram polling conflict: <Telegram description>; stopping", shuts down cleanly
+and exits with code 3. The systemd unit uses `RestartPreventExitStatus=3` to prevent
+restart loops. Stop the other poller or clear the webhook described in the error
+before restarting. Transport and server errors continue retrying with backoff.
 
 Reconciliation runs every 60 seconds, with a complete scan every 10 ticks and 20
 existence reads per tick. Default discovery includes `appServer`, `cli`, and

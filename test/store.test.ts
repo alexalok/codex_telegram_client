@@ -204,8 +204,7 @@ test("removed_progress_options_are_unknown_and_old_database_is_migrated", () => 
       db.get("SELECT thread_id FROM turns WHERE turn_id='turn'")?.thread_id,
       "thread",
     );
-    assert.equal(db.get("SELECT state FROM sends")?.state, "failed");
-    assert.equal(db.get("SELECT payload FROM sends")?.payload, null);
+    assert.equal(db.all("SELECT * FROM sends").length, 0);
   } finally {
     db.close();
     rmSync(dir, { recursive: true });

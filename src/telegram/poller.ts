@@ -5,8 +5,8 @@ import { type BotApi, BotError } from "./api.js";
 import { service, topicThreadId, type Update } from "./types.js";
 export const topicKey = topicThreadId;
 export class PollingConflict extends Error {
-  constructor() {
-    super("Another client is polling this bot token; stopping");
+  constructor(description: string) {
+    super(`Telegram polling conflict: ${description}; stopping`);
   }
 }
 export class Poller {
@@ -207,7 +207,7 @@ export class Poller {
       );
     } catch (error) {
       if (error instanceof BotError && error.code === 409)
-        throw new PollingConflict();
+        throw new PollingConflict(error.message);
       throw error;
     }
   }

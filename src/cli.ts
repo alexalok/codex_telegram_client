@@ -7,6 +7,7 @@ import { loadConfig } from "./config/index.js";
 import { doctor } from "./doctor.js";
 import { ClientRuntime } from "./runtime.js";
 import { Store } from "./store/index.js";
+import { PollingConflict } from "./telegram/poller.js";
 import { createSender } from "./telegram/sender.js";
 
 const args = process.argv.slice(2);
@@ -88,7 +89,7 @@ async function main(): Promise<void> {
     );
     await runtime.stop();
     store.close();
-    process.exit(1);
+    process.exit(error instanceof PollingConflict ? 3 : 1);
   }
 }
 main().catch((error) => {

@@ -141,10 +141,11 @@ test("poller_fatal_signal_closes_runtime_and_exits_nonzero_without_hanging", asy
       preload,
       `import {ClientRuntime} from ${JSON.stringify(join(root, "src/runtime.ts"))};
 import {BotApi} from ${JSON.stringify(join(root, "src/telegram/api.ts"))};
+import {PollingConflict} from ${JSON.stringify(join(root, "src/telegram/poller.ts"))};
 import {writeFileSync} from "node:fs";
 globalThis.fetch=async()=>new Response(JSON.stringify({ok:true,result:{id:42}}),{status:200});
 BotApi.prototype.call=async()=>({id:42});
-ClientRuntime.prototype.start=async function(){await this.codex.connect();setInterval(()=>{},10000);this.failure=Promise.resolve(Error("Another client is polling this bot token; stopping"));};
+ClientRuntime.prototype.start=async function(){await this.codex.connect();setInterval(()=>{},10000);this.failure=Promise.resolve(new PollingConflict("Conflict: terminated by other getUpdates request"));};
 const stop=ClientRuntime.prototype.stop;
 ClientRuntime.prototype.stop=async function(){await stop.call(this);writeFileSync(${JSON.stringify(stopped)},String(this.codex.connected));};`,
     );
@@ -175,11 +176,19 @@ ClientRuntime.prototype.stop=async function(){await stop.call(this);writeFileSyn
       child.on("exit", resolve);
     });
     clearTimeout(timer);
-    assert.equal(code, 1, stderr);
+    assert.equal(code, 3, stderr);
+    assert.match(
+      await readFile(
+        join(root, "deploy/codex_telegram_client.service"),
+        "utf8",
+      ),
+      /^RestartPreventExitStatus=3$/m,
+    );
     assert.equal(
       (
-        stderr.match(/Another client is polling this bot token; stopping/g) ??
-        []
+        stderr.match(
+          /Telegram polling conflict: Conflict: terminated by other getUpdates request; stopping/g,
+        ) ?? []
       ).length,
       1,
     );

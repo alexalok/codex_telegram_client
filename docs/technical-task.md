@@ -777,8 +777,9 @@ ignored; for General openers the target is the forwarded copy.
 `sendChatAction(typing)` every 4 s while a turn runs. Both switchable.
 
 9.11 Update journal and downtime drain. A `getUpdates` HTTP 409 conflict is fatal:
-log "Another client is polling this bot token; stopping" once, drain workers,
-close the Codex socket and SQLite store, and exit nonzero. Transport and 5xx
+log "Telegram polling conflict: <Telegram description>; stopping" once, drain workers,
+close the Codex socket and SQLite store, and exit with code 3. The systemd unit
+sets `RestartPreventExitStatus=3` so conflicts do not cause restart loops. Transport and 5xx
 errors continue retrying with backoff; 429 respects `retry_after`.
 Every `getUpdates` result is written to
 `updates(update_id PK, json, received_at, state)` in the same transaction that

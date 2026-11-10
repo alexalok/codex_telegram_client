@@ -1005,7 +1005,7 @@ test("polling_conflict_reaches_fatal_exit_path_and_shutdown_closes_socket_after_
     const failure = await app.failure;
     assert.equal(
       failure.message,
-      "Another client is polling this bot token; stopping",
+      "Telegram polling conflict: Conflict: terminated by other getUpdates request; stopping",
     );
     assert.equal(polls, 2);
     let flushed = false;
